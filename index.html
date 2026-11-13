@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Course Reader</title>
+  </head>
+  <body>
+    <a class="skip" href="#reader">Skip to reading view</a>
+    <header class="bar">
+      <span class="brand">Course Reader</span>
+      <div class="model" id="model" role="group" aria-label="On-device model">
+        <span id="model-state">Checking on-device model…</span>
+        <button type="button" id="model-download" hidden>Download on-device model</button>
+        <progress id="model-progress" max="1" value="0" hidden aria-label="On-device model download"></progress>
+      </div>
+    </header>
+
+    <main id="main">
+      <p class="notice" id="fixture-notice" hidden>Fixture data. No model runs on this page.</p>
+      <p class="notice" id="cloud-notice" hidden>Cloud not configured: on-device only.</p>
+
+      <section id="open" class="open" aria-label="Open a document">
+        <label class="drop" id="drop" for="file">
+          <span class="drop-title">Open a PDF or page photo</span>
+        </label>
+        <input type="file" id="file" accept="application/pdf,image/png,image/jpeg,image/webp" />
+      </section>
+
+      <div id="doc" class="doc" hidden>
+        <div class="doc-bar">
+          <p class="doc-name" id="doc-name"></p>
+          <label class="lock"><input type="checkbox" id="lock" /> Keep on this device</label>
+          <button type="button" id="read" class="primary">Read document</button>
+          <button type="button" id="open-another">Open another</button>
+        </div>
+        <div class="doc-grid">
+          <nav aria-label="Pages" class="pages">
+            <ol id="page-list"></ol>
+          </nav>
+          <div id="reader" class="reader" tabindex="-1"></div>
+          <aside class="ledger" aria-labelledby="ledger-title">
+            <h2 id="ledger-title">Where pages were read</h2>
+            <dl>
+              <div><dt>On this device</dt><dd id="ledger-device">0 pages</dd></div>
+              <div><dt>Sent to cloud</dt><dd id="ledger-cloud">0 pages</dd></div>
+            </dl>
+            <h3 class="ledger-sub">Left this device</h3>
+            <ul id="ledger-sent"><li>Nothing</li></ul>
+          </aside>
+        </div>
+      </div>
+    </main>
+
+    <div id="announcer" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

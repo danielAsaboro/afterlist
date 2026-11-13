@@ -1,0 +1,14 @@
+node_modules
+dist
+*.log
+.env
+.env.*
+!.env.example
+*.local
+.firebase/
+.DS_Store
+.idea
+.vscode/*
+# private notes live in the parent folder, never here
+hackathon/
+evidence/
