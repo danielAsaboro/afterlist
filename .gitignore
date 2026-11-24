@@ -12,7 +12,8 @@ dist
 # private notes live in the parent folder, never here
 hackathon/
 evidence/
-experiments/
+experiments/*
+!experiments/eval/
 
 # iOS build output
 ios/build/
