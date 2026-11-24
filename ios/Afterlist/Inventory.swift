@@ -16,6 +16,8 @@ struct Photo: Codable, Identifiable, Sendable {
     var source: Source?
     var error: String?
     var found: [Found] = []
+    /// Object boxes with embeddings, found on this iPhone. Never leave it. Optional so older saves still load.
+    var sightings: [Sighting]? = nil
 }
 
 struct Price: Codable, Sendable {
@@ -72,6 +74,9 @@ struct Item: Codable, Identifiable, Sendable {
     var price: Price?
     var manualUsd: Double?
     var origin: Origin = .photo
+    /// One entry per real object told apart across photos, best view first.
+    var objects: [[Seen]]? = nil
+    var unsure: [Unsure]? = nil
 
     var name: String { label ?? kind }
     var unitPrice: Double? { manualUsd ?? price?.usd }
@@ -83,10 +88,12 @@ func itemKey(_ room: Room, _ kind: String, _ label: String? = nil) -> String {
 }
 
 /// Same rules as the web app: the same kind in the same room across photos is one item;
-/// its count is the largest count in any single photo. Decisions, prices and spoken items survive.
-func mergeItems(_ photos: [Photo], _ previous: [Item]) -> [Item] {
+/// its count is the largest count in any single photo, unless objects told apart across photos are more.
+/// Decisions, prices and spoken items survive.
+func mergeItems(_ photos: [Photo], _ previous: [Item], answers: [String: Bool] = [:]) -> [Item] {
     var byKey: [String: Item] = [:]
     var order: [String] = []
+    var sightings: [String: [Sighting]] = [:]
     for p in photos where p.status == .done {
         for f in p.found {
             let key = itemKey(p.room, f.kind)
@@ -96,6 +103,21 @@ func mergeItems(_ photos: [Photo], _ previous: [Item]) -> [Item] {
             if !it.devices.contains(p.device) { it.devices.append(p.device) }
             byKey[key] = it
         }
+        let kinds = Set(p.found.map(\.kind))
+        for s in p.sightings ?? [] {
+            guard let kind = s.kinds.first(where: kinds.contains) else { continue }
+            sightings[itemKey(p.room, kind), default: []].append(s)
+        }
+    }
+    func seen(_ s: Sighting) -> Seen { Seen(id: s.id, photoId: s.photoId, box: s.box) }
+    for (key, list) in sightings {
+        let g = Grouping.group(list, answers: answers)
+        let objects = g.groups.filter { $0.count > 1 || $0[0].score >= Grouping.sure }.map { $0.map(seen) }
+        guard var it = byKey[key] else { continue }
+        it.objects = objects
+        it.unsure = g.unsure.map { Unsure(a: seen($0.0), b: seen($0.1), sim: $0.2) }
+        it.count = max(it.count, objects.count)
+        byKey[key] = it
     }
     for old in previous {
         if var now = byKey[old.key] {

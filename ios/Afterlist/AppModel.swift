@@ -31,6 +31,10 @@ final class AppModel {
     var busy = false
     let device = "This iPhone"
     private var seq = 0
+    /// The owner's answers to "Same one?", by pair of sightings.
+    private var answers: [String: Bool] = [:]
+    private func remerge(_ base: [Item]? = nil) { items = mergeItems(photos, base ?? items, answers: answers) }
+    func answer(_ a: String, _ b: String, same: Bool) { answers[Grouping.pairKey(a, b)] = same; remerge(); save() }
     private var scanning = false
 
     private let dir: URL = {
@@ -110,10 +114,13 @@ final class AppModel {
                     guard let j = photos.firstIndex(where: { $0.id == id }) else { continue }
                     photos[j].status = .done; photos[j].ms = r.ms; photos[j].source = .onDevice; photos[j].found = r.found
                     if !photos[j].roomSetByUser { photos[j].room = r.room }
+                    // Boxes and embeddings to tell objects apart across photos; a failure only loses the grouping.
+                    let seen = await Objects.find(id, cg)
+                    if let k = photos.firstIndex(where: { $0.id == id }) { photos[k].sightings = seen }
                 } catch {
                     if let j = photos.firstIndex(where: { $0.id == id }) { photos[j].status = .failed; photos[j].error = error.localizedDescription }
                 }
-                items = mergeItems(photos, items)
+                remerge()
                 save()
             }
         }
@@ -122,7 +129,7 @@ final class AppModel {
     func setRoom(_ id: String, _ room: Room) {
         guard let i = photos.firstIndex(where: { $0.id == id }) else { return }
         photos[i].room = room; photos[i].roomSetByUser = true
-        items = mergeItems(photos, items); save()
+        remerge(); save()
     }
 
     // MARK: items
@@ -131,7 +138,7 @@ final class AppModel {
         if source == .inCloud { sent.append(SentEntry(what: "Your words: “\(line)”", bytes: line.utf8.count)) }
         let key = itemKey(r.room, r.kind.rawValue, r.name)
         items.removeAll { $0.key == key }
-        items = mergeItems(photos, items + [Item(key: key, room: r.room, kind: r.kind.rawValue, label: r.name, count: r.count, devices: [device], decision: .keep, origin: .spoken)])
+        remerge(items + [Item(key: key, room: r.room, kind: r.kind.rawValue, label: r.name, count: r.count, devices: [device], decision: .keep, origin: .spoken)])
         save()
     }
 
@@ -170,18 +177,20 @@ final class AppModel {
     func wipe() {
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("photos"), withIntermediateDirectories: true)
-        photos = []; items = []; sent = []; seq = 0
+        photos = []; items = []; sent = []; seq = 0; answers = [:]
     }
 
     // MARK: persistence (this iPhone only)
-    private struct Saved: Codable { var seq: Int; var photos: [Photo]; var items: [Item]; var sent: [SentEntry]; var limit: Double; var ca: Bool }
+    private struct Saved: Codable { var seq: Int; var photos: [Photo]; var items: [Item]; var sent: [SentEntry]; var limit: Double; var ca: Bool; var answers: [String: Bool]? }
     func save() {
-        let s = Saved(seq: seq, photos: photos.map { var p = $0; if p.status == .scanning { p.status = .waiting }; return p }, items: items, sent: sent, limit: limit, ca: californiaTotalLoss)
+        let s = Saved(seq: seq, photos: photos.map { var p = $0; if p.status == .scanning { p.status = .waiting }; return p }, items: items, sent: sent, limit: limit, ca: californiaTotalLoss, answers: answers)
         try? JSONEncoder().encode(s).write(to: dir.appendingPathComponent("state.json"))
     }
     private func restore() {
         guard let d = try? Data(contentsOf: dir.appendingPathComponent("state.json")), let s = try? JSONDecoder().decode(Saved.self, from: d) else { return }
-        seq = s.seq; photos = s.photos; items = s.items; sent = s.sent; limit = s.limit; californiaTotalLoss = s.ca
+        seq = s.seq; photos = s.photos; sent = s.sent; limit = s.limit; californiaTotalLoss = s.ca
+        answers = s.answers ?? [:]
+        remerge(s.items)
     }
 }
 

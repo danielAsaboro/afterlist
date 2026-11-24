@@ -32,6 +32,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var canDownload by mutableStateOf(false); private set
     var busy by mutableStateOf(false); private set
     private var seq = 0
+    /** The owner's answers to "Same one?", by pair of sightings. */
+    private var answers = mapOf<String, Boolean>()
+    private fun remerge(base: List<Item> = items) { items = mergeItems(photos, base, answers) }
     private var scanning = false
 
     private val dir = File(app.filesDir, "afterlist").apply { File(this, "photos").mkdirs() }
@@ -111,10 +114,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     try {
                         val r = Ai.scan(bmp ?: error("Can’t read image"))
                         setPhoto(p.id) { it.copy(status = "done", ms = r.ms, found = r.found, room = if (it.roomSetByUser) it.room else r.room) }
+                        // Boxes and embeddings to tell objects apart across photos; a failure only loses the grouping.
+                        val seen = withContext(Dispatchers.Default) { runCatching { Objects.find(getApplication(), p.id, bmp) }.getOrDefault(emptyList()) }
+                        setPhoto(p.id) { it.copy(sightings = seen) }
                     } catch (e: Exception) {
                         setPhoto(p.id) { it.copy(status = "failed", error = e.message ?: e.javaClass.simpleName) }
                     }
-                    items = mergeItems(photos, items); save()
+                    remerge(); save()
                 }
             } finally { scanning = false }
         }
@@ -124,8 +130,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setRoom(id: String, room: String) {
         setPhoto(id) { it.copy(room = room, roomSetByUser = true) }
-        items = mergeItems(photos, items); save()
+        remerge(); save()
     }
+
+    fun answer(a: String, b: String, same: Boolean) { answers = answers + (pairKey(a, b) to same); remerge(); save() }
 
     fun update(key: String, f: (Item) -> Item) { items = items.map { if (it.key == key) f(it) else it }; save() }
 
@@ -134,7 +142,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val kind = if (r.kind in KINDS) r.kind else "other"
         val key = itemKey(r.room, kind, r.name)
         if (r.source == Source.IN_CLOUD) sent = sent + Sent("Your words: “$line”", line.toByteArray().size)
-        items = mergeItems(photos, items.filter { it.key != key } + Item(key = key, room = r.room, kind = kind, label = r.name, count = r.count, devices = listOf(device), decision = "keep", origin = "spoken"))
+        remerge(items.filter { it.key != key } + Item(key = key, room = r.room, kind = kind, label = r.name, count = r.count, devices = listOf(device), decision = "keep", origin = "spoken"))
         save()
     }
 
@@ -160,17 +168,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun wipe() {
         dir.deleteRecursively(); File(dir, "photos").mkdirs()
-        photos = emptyList(); items = emptyList(); sent = emptyList(); seq = 0
+        photos = emptyList(); items = emptyList(); sent = emptyList(); seq = 0; answers = emptyMap()
     }
 
-    private data class Saved(val seq: Int, val photos: List<Photo>, val items: List<Item>, val sent: List<Sent>, val limit: Double, val ca: Boolean)
+    private data class Saved(val seq: Int, val photos: List<Photo>, val items: List<Item>, val sent: List<Sent>, val limit: Double, val ca: Boolean, val answers: Map<String, Boolean>? = null)
     fun save() {
-        val s = Saved(seq, photos.map { if (it.status == "scanning") it.copy(status = "waiting") else it }, items, sent, limit, californiaTotalLoss)
+        val s = Saved(seq, photos.map { if (it.status == "scanning") it.copy(status = "waiting") else it }, items, sent, limit, californiaTotalLoss, answers)
         runCatching { stateFile.writeText(Gson().toJson(s)) }
     }
     private fun restore() {
         val s = runCatching { Gson().fromJson(stateFile.readText(), Saved::class.java) }.getOrNull() ?: return
-        seq = s.seq; photos = s.photos; items = s.items; sent = s.sent; limit = s.limit; californiaTotalLoss = s.ca
+        // Gson skips Kotlin defaults, so lists added later come back null from older saves.
+        @Suppress("SENSELESS_COMPARISON", "USELESS_ELVIS")
+        fun Photo.fixed() = copy(sightings = sightings ?: emptyList())
+        @Suppress("SENSELESS_COMPARISON", "USELESS_ELVIS")
+        fun Item.fixed() = copy(objects = objects ?: emptyList(), unsure = unsure ?: emptyList())
+        seq = s.seq; photos = s.photos.map { it.fixed() }; sent = s.sent; limit = s.limit; californiaTotalLoss = s.ca
+        answers = s.answers ?: emptyMap()
+        remerge(s.items.map { it.fixed() })
     }
 
     val deviceName: String = Build.MODEL

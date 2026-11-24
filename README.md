@@ -8,7 +8,7 @@ Built with [Firebase AI Logic hybrid inference](https://firebase.google.com/docs
 
 1. **Add photos and videos of your home.** Birthday videos, holiday snaps, old listing photos: anything that shows a room.
 2. **Each photo is read on this device.** The on-device model names the belongings it can see from a fixed list (sofa, television, piano…) and the room. A second on-device pass checks each one ("is there clearly a toaster in this photo?") and drops anything it can't confirm.
-3. **The list merges itself.** The same couch in 14 photos is one couch. Items are grouped by room, with the photos that prove them.
+3. **The list merges itself, object by object.** The device boxes each object and fingerprints the box. The same couch in 14 photos is one couch; two different chairs in two photos are two chairs. When two views are close but not certain, it asks you "Same chair?" with both crops, and your answer wins.
 4. **Say what the photos missed.** "Mum's Yamaha upright piano, living room" becomes an item.
 5. **Find the exact model, only for what you choose.** Draw a box around one item. The device reads any brand or model number printed on it, and shows you that text and the crop. Only those two go to Gemini in the cloud, which searches shops with Google Search and URL context and returns up to three matching products, each with a price, a link and the details that match. You say which one it is ("This one") or that it's a comparable replacement ("Close enough"); the export records which.
 6. **Export the claim list.** A room-by-room CSV, the total against your contents limit, and, in California, how much your list unlocks beyond the 60% paid without a list ([SB 495](https://legiscan.com/CA/text/SB495/2025)).
@@ -22,6 +22,7 @@ Every result says where it ran ("On this device · 6.2 s" or "Cloud"), and a led
 | Read a photo or video frame | **On-device only** (`ONLY_ON_DEVICE`) — no cloud fallback, ever | Years of family photos show kids, IDs, the layout of the home and where the valuables were. They must never be uploaded. |
 | Turn a spoken or typed sentence into an item | **On-device first** (`PREFER_ON_DEVICE`, iOS `HybridModel(primary: systemModel, secondary: gemini)`) | Fast and private; only the owner's own words can fall back. |
 | Read printed brand or model text on a crop | **On-device only** (web: Gemini Nano; iOS: Vision; Android: ML Kit) | Turns a lookalike hunt into a text search without sending anything. |
+| Tell the same object apart across photos | **On-device only**, no model call (web and Android: MediaPipe EfficientDet-Lite0 boxes + MobileNet-V3 embeddings; iOS: Vision saliency + feature prints) | Grouping compares every photo with every other photo, so it must run where the photos are. |
 | Identify one item and price it | **Cloud only** (`ONLY_IN_CLOUD` + Google Search + URL context) | Needs the live web, which only the cloud has. Only the owner-drawn crop of one object and its printed text are sent, both shown before sending. The owner picks from up to three candidates. |
 
 Without a Firebase project the apps still work fully on-device (scan, merge, voice, export); pricing is simply off.
@@ -77,6 +78,7 @@ Requires Xcode 27 and iOS 27 with Apple Intelligence. Cloud (optional): add your
 - Prices are estimates from public listings, shown with their sources. Afterlist is not a valuation and not legal advice.
 - On-device reading takes about 5–20 seconds per photo, so a whole camera roll is a job to leave running.
 - The on-device model can miss things or name something that isn't there; every item needs your "Keep".
+- Object grouping knows about 20 kinds of furniture and electronics (the detector's household classes); other kinds fall back to the largest count in any one photo. On iOS, Vision only boxes the one or two most prominent objects per photo.
 
 ## Licence
 

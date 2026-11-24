@@ -18,12 +18,21 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "FIREBASE_API_KEY", prop("firebase.apiKey"))
         buildConfigField("String", "FIREBASE_APP_ID", prop("firebase.appId"))
         buildConfigField("String", "FIREBASE_PROJECT_ID", prop("firebase.projectId"))
+        // Gemini Nano phones are all 64-bit ARM; x86_64 is for the emulator. Keeps MediaPipe's native code to two copies.
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         buildConfigField("String", "CLOUD_MODEL", "\"gemini-3.5-flash-lite\"")
     }
     buildFeatures { compose = true; buildConfig = true }
+    // The detector and embedder models are shared with the web app; the web-only runtime is left out.
+    sourceSets.getByName("main").assets.directories.add("../../public/mediapipe")
+    androidResources {
+        ignoreAssetsPatterns += "!vision_wasm_*"
+        noCompress += "tflite"
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }
 
@@ -46,4 +55,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("com.google.code.gson:gson:2.13.2")
     implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
+    implementation("com.google.mediapipe:tasks-vision:1.2.3")
+    testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.test:runner:1.7.0")
 }

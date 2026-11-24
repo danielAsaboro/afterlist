@@ -38,6 +38,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -251,8 +253,41 @@ fun ItemRow(it: Item, vm: AppViewModel, onPrice: () -> Unit) {
                     Text(usd(p.usd), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
+            if (it.objects.size > 1 || it.unsure.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                it.objects.forEachIndexed { n, o ->
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        SeenThumb(o[0], vm, "${it.name} ${n + 1}")
+                        Text(if (o.size > 1) "in ${o.size} photos" else "1 photo", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            it.unsure.firstOrNull()?.let { u ->
+                Column(Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp)).padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Same ${it.name}?", fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        SeenThumb(u.a, vm, it.name); SeenThumb(u.b, vm, it.name)
+                        OutlinedButton(onClick = { vm.answer(u.a.id, u.b.id, true) }) { Text("Same") }
+                        OutlinedButton(onClick = { vm.answer(u.a.id, u.b.id, false) }) { Text("Different") }
+                    }
+                }
+            }
         }
     }
+}
+
+/** A crop of where something was seen, cut on the phone. */
+@Composable
+fun SeenThumb(s: Seen, vm: AppViewModel, label: String) {
+    val crop by produceState<Bitmap?>(null, s.id) {
+        value = withContext(Dispatchers.IO) {
+            vm.bitmap(s.photoId)?.let { b ->
+                val x = (s.box.x * b.width).toInt().coerceIn(0, b.width - 1); val y = (s.box.y * b.height).toInt().coerceIn(0, b.height - 1)
+                Bitmap.createBitmap(b, x, y, (s.box.w * b.width).toInt().coerceIn(1, b.width - x), (s.box.h * b.height).toInt().coerceIn(1, b.height - y))
+            }
+        }
+    }
+    val m = Modifier.size(56.dp).clip(RoundedCornerShape(6.dp)).border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp))
+    crop?.let { Image(it.asImageBitmap(), label, m, contentScale = ContentScale.Crop) } ?: Box(m.background(MaterialTheme.colorScheme.surfaceVariant))
 }
 
 @Composable

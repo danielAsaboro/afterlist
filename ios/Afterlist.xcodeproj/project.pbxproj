@@ -12,6 +12,7 @@
 		635F16E2D2230CF7B6BE91A8 /* Vocab.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFB91BE4279407E99EED4D81 /* Vocab.swift */; };
 		9341BC963E1F6F07573287F1 /* Scanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 175CB19DD11AB7FF8C6FB035 /* Scanner.swift */; };
 		9F236F61DEA0027CC967B64D /* Cloud.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6F68EA3A01EBD49FC912451 /* Cloud.swift */; };
+		A1EC25E8E80EF467119C23B8 /* Group.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68DA6C8D8E4A99A76FD0218C /* Group.swift */; };
 		A8DD1C0AB4B4CFF21630319B /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F792306B53FF053F873B3AD0 /* AppModel.swift */; };
 		C6A752DC504DC59D59FE979C /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62F7C9590ADA5CE3BEA60AB7 /* ContentView.swift */; };
 		C849FEFDE5693778DA51E25F /* AfterlistApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C165B4C0C619A7E574203861 /* AfterlistApp.swift */; };
@@ -21,6 +22,7 @@
 /* Begin PBXFileReference section */
 		175CB19DD11AB7FF8C6FB035 /* Scanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Scanner.swift; sourceTree = "<group>"; };
 		62F7C9590ADA5CE3BEA60AB7 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		68DA6C8D8E4A99A76FD0218C /* Group.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Group.swift; sourceTree = "<group>"; };
 		85ABAB2909D782E53038B0D1 /* Inventory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Inventory.swift; sourceTree = "<group>"; };
 		BFB91BE4279407E99EED4D81 /* Vocab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Vocab.swift; sourceTree = "<group>"; };
 		C165B4C0C619A7E574203861 /* AfterlistApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AfterlistApp.swift; sourceTree = "<group>"; };
@@ -49,6 +51,7 @@
 				F792306B53FF053F873B3AD0 /* AppModel.swift */,
 				E6F68EA3A01EBD49FC912451 /* Cloud.swift */,
 				62F7C9590ADA5CE3BEA60AB7 /* ContentView.swift */,
+				68DA6C8D8E4A99A76FD0218C /* Group.swift */,
 				85ABAB2909D782E53038B0D1 /* Inventory.swift */,
 				175CB19DD11AB7FF8C6FB035 /* Scanner.swift */,
 				BFB91BE4279407E99EED4D81 /* Vocab.swift */,
@@ -140,6 +143,7 @@
 				A8DD1C0AB4B4CFF21630319B /* AppModel.swift in Sources */,
 				9F236F61DEA0027CC967B64D /* Cloud.swift in Sources */,
 				C6A752DC504DC59D59FE979C /* ContentView.swift in Sources */,
+				A1EC25E8E80EF467119C23B8 /* Group.swift in Sources */,
 				E654C0D3B21E7A8232A4007A /* Inventory.swift in Sources */,
 				9341BC963E1F6F07573287F1 /* Scanner.swift in Sources */,
 				635F16E2D2230CF7B6BE91A8 /* Vocab.swift in Sources */,

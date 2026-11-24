@@ -18,6 +18,8 @@ data class Photo(
     val ms: Long? = null,
     val error: String? = null,
     val found: List<Found> = emptyList(),
+    /** Object boxes with embeddings from the on-device detector. Never leave the device. */
+    val sightings: List<Sighting> = emptyList(),
 )
 
 data class Link(val title: String, val uri: String)
@@ -55,6 +57,9 @@ data class Item(
     val price: Price? = null,
     val manualUsd: Double? = null,
     val origin: String = "photo", // photo | spoken
+    /** One entry per real object told apart across photos, best view first. */
+    val objects: List<List<Seen>> = emptyList(),
+    val unsure: List<Unsure> = emptyList(),
 ) {
     val name get() = label ?: kind
     val unitPrice get() = manualUsd ?: price?.usd
@@ -63,9 +68,11 @@ data class Item(
 
 fun itemKey(room: String, kind: String, label: String? = null) = "$room|$kind|${label ?: ""}".lowercase()
 
-/** Same rules as web and iOS: one item per kind per room; count is the largest in any single photo. */
-fun mergeItems(photos: List<Photo>, previous: List<Item>): List<Item> {
+/** Same rules as web and iOS: one item per kind per room; count is the largest in any single photo,
+ *  unless the detector tells more objects apart across photos. */
+fun mergeItems(photos: List<Photo>, previous: List<Item>, answers: Map<String, Boolean> = emptyMap()): List<Item> {
     val byKey = LinkedHashMap<String, Item>()
+    val sightings = LinkedHashMap<String, List<Sighting>>()
     for (p in photos) {
         if (p.status != "done") continue
         for (f in p.found) {
@@ -77,6 +84,19 @@ fun mergeItems(photos: List<Photo>, previous: List<Item>): List<Item> {
                 devices = if (p.device in it.devices) it.devices else it.devices + p.device,
             )
         }
+        val kinds = p.found.map { it.kind }.toSet()
+        for (s in p.sightings) {
+            val kind = DETECTOR_KINDS[s.label]?.firstOrNull { it in kinds } ?: continue
+            val key = itemKey(p.room, kind)
+            sightings[key] = (sightings[key] ?: emptyList()) + s
+        }
+    }
+    fun seen(s: Sighting) = Seen(s.id, s.photoId, s.box)
+    for ((key, list) in sightings) {
+        val it = byKey.getValue(key)
+        val g = group(list, answers)
+        val objects = g.groups.filter { it.size > 1 || it[0].score >= SURE }.map { it.map(::seen) }
+        byKey[key] = it.copy(count = max(it.count, objects.size), objects = objects, unsure = g.unsure.map { (a, b, sim) -> Unsure(seen(a), seen(b), sim) })
     }
     for (old in previous) {
         val now = byKey[old.key]

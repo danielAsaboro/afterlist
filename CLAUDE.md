@@ -5,15 +5,17 @@ Sponsor mechanism (critical path): Firebase AI Logic hybrid inference (Web).
 - Photos and video frames: `ONLY_ON_DEVICE`, image input, two passes (closed-list kinds → one true/false checklist call). Never a cloud fallback.
 - Spoken/typed line → fields: `PREFER_ON_DEVICE` (only the owner's own words can fall back).
 - Identify one item: printed text read `ONLY_ON_DEVICE` from the owner-drawn crop, then `ONLY_IN_CLOUD` + Google Search + URL context on that crop and text only (both shown before sending) → up to 3 candidates; the owner marks one Exact or Comparable. Same prompt and JSON on web, iOS and Android.
+- Same object across photos (on device, no model call): detector boxes + an embedding per box (MediaPipe EfficientDet-Lite0 + MobileNet-V3 on web and Android, Vision saliency + feature prints on iOS), grouped per room and kind, never two boxes from one photo; close calls become a "Same one?" question.
 - `response.inferenceSource` shown on every result; the ledger counts bytes that left the device.
 In scope (v1): add photos/videos → on-device scan → review/merge → speak or type items → price → claim maths → CSV export; IndexedDB persistence.
 Not building: iOS, receipts/documents, background scan, automatic face blur, valuations/legal advice, accounts, PDF export.
 
 Stack: Vite + TypeScript (no framework), firebase JS SDK 13.x (`firebase/ai`, `firebase/app-check`), vitest.
-Run: `npm run dev` (port 5174 via parent `.claude/launch.json`) · Test: `npm test` · Build: `npm run build` · Deploy: not yet (needs Daniel's yes).
+Run: `npm run dev` (copies the MediaPipe runtime into `public/mediapipe` first) (port 5174 via parent `.claude/launch.json`) · Test: `npm test` · Build: `npm run build` · Deploy: not yet (needs Daniel's yes).
 
 Repo map:
 - `src/firebase.ts`: app, App Check, the scan/line/label/identify models, device-model state.
+- `src/group.ts`: same-object grouping (pure, tested in `group.test.ts`); `src/objects.ts`: MediaPipe boxes and embeddings, loaded lazily from `public/mediapipe`.
 - `src/inventory.ts`: merge, policy maths, CSV, candidate parsing (pure, unit-tested in `inventory.test.ts`).
 - `src/vocab.ts`: closed room and item vocabularies.
 - `src/media.ts`: photos/video frames/crops → small JPEGs in memory.

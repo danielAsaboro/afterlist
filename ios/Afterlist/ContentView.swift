@@ -193,10 +193,54 @@ struct ItemRow: View {
                     Text(p.usd, format: .currency(code: "USD").precision(.fractionLength(0))).font(.caption).foregroundStyle(.secondary)
                 }
             }
+            if let objects = item.objects, objects.count > 1 || !(item.unsure ?? []).isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(Array(objects.enumerated()), id: \.offset) { n, o in
+                        VStack(spacing: 2) {
+                            SeenThumb(seen: o[0], label: "\(item.name) \(n + 1)")
+                            Text(o.count > 1 ? "in \(o.count) photos" : "1 photo").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if let u = item.unsure?.first {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Same \(item.name)?").font(.subheadline.bold())
+                    HStack(spacing: 8) {
+                        SeenThumb(seen: u.a, label: item.name)
+                        SeenThumb(seen: u.b, label: item.name)
+                        Button("Same") { model.answer(u.a.id, u.b.id, same: true) }.buttonStyle(.bordered)
+                        Button("Different") { model.answer(u.a.id, u.b.id, same: false) }.buttonStyle(.bordered)
+                    }
+                }
+                .padding(8)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [4])))
+            }
         }
         .opacity(item.decision == .reject ? 0.5 : 1)
         .buttonStyle(.borderless)
         .onAppear { manual = item.manualUsd.map { String(Int($0)) } ?? "" }
+    }
+}
+
+/// A crop of where something was seen, cut on the iPhone.
+struct SeenThumb: View {
+    @Environment(AppModel.self) private var model
+    let seen: Seen
+    let label: String
+    var body: some View {
+        Group {
+            if let crop = crop() { Image(uiImage: crop).resizable().scaledToFill() } else { Color.secondary.opacity(0.2) }
+        }
+        .frame(width: 56, height: 56)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.4)))
+        .accessibilityLabel(label)
+    }
+    private func crop() -> UIImage? {
+        guard let cg = model.image(seen.photoId)?.cgImage else { return nil }
+        let W = Double(cg.width), H = Double(cg.height), b = seen.box
+        return cg.cropping(to: CGRect(x: b.x * W, y: b.y * H, width: b.w * W, height: b.h * H)).map(UIImage.init(cgImage:))
     }
 }
 
