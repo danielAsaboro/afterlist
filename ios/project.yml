@@ -1,0 +1,31 @@
+name: Afterlist
+options:
+  bundleIdPrefix: app.afterlist
+  deploymentTarget:
+    iOS: "27.0"
+packages:
+  Firebase:
+    url: https://github.com/firebase/firebase-ios-sdk
+    from: 12.13.0
+targets:
+  Afterlist:
+    type: application
+    platform: iOS
+    sources: [Afterlist]
+    dependencies:
+      - package: Firebase
+        product: FirebaseAILogic
+      - package: Firebase
+        product: FirebaseAppCheck
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.afterlist.ios
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Afterlist
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: Afterlist reads your photos on this iPhone to list what you owned. Photos never leave the device.
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_STYLE: Automatic

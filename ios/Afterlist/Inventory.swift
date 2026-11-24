@@ -1,0 +1,107 @@
+import Foundation
+
+enum Source: String, Codable, Sendable { case onDevice = "on_device", inCloud = "in_cloud" }
+
+struct Found: Codable, Hashable, Sendable { var kind: String; var count: Int }
+
+struct Photo: Codable, Identifiable, Sendable {
+    enum Status: String, Codable, Sendable { case waiting, scanning, done, failed }
+    var id: String
+    var name: String
+    var room: Room = .other
+    var roomSetByUser = false
+    var device: String
+    var status: Status = .waiting
+    var ms: Int?
+    var source: Source?
+    var error: String?
+    var found: [Found] = []
+}
+
+struct Price: Codable, Sendable {
+    var make: String
+    var model: String
+    var usd: Double
+    var sources: [Link]
+    var source: Source
+    var bytesSent: Int
+    struct Link: Codable, Sendable, Hashable { var title: String; var uri: String }
+}
+
+struct Item: Codable, Identifiable, Sendable {
+    enum Decision: String, Codable, Sendable { case pending, keep, reject }
+    enum Origin: String, Codable, Sendable { case photo, spoken }
+    var id: String { key }
+    var key: String
+    var room: Room
+    var kind: String
+    var label: String?
+    var count: Int
+    var photoIds: [String] = []
+    var devices: [String] = []
+    var decision: Decision = .pending
+    var price: Price?
+    var manualUsd: Double?
+    var origin: Origin = .photo
+
+    var name: String { label ?? kind }
+    var unitPrice: Double? { manualUsd ?? price?.usd }
+    var lineTotal: Double { (unitPrice ?? 0) * Double(count) }
+}
+
+func itemKey(_ room: Room, _ kind: String, _ label: String? = nil) -> String {
+    "\(room.rawValue)|\(kind)|\(label ?? "")".lowercased()
+}
+
+/// Same rules as the web app: the same kind in the same room across photos is one item;
+/// its count is the largest count in any single photo. Decisions, prices and spoken items survive.
+func mergeItems(_ photos: [Photo], _ previous: [Item]) -> [Item] {
+    var byKey: [String: Item] = [:]
+    var order: [String] = []
+    for p in photos where p.status == .done {
+        for f in p.found {
+            let key = itemKey(p.room, f.kind)
+            var it = byKey[key] ?? { order.append(key); return Item(key: key, room: p.room, kind: f.kind, count: 0) }()
+            it.count = max(it.count, f.count)
+            if !it.photoIds.contains(p.id) { it.photoIds.append(p.id) }
+            if !it.devices.contains(p.device) { it.devices.append(p.device) }
+            byKey[key] = it
+        }
+    }
+    for old in previous {
+        if var now = byKey[old.key] {
+            now.decision = old.decision; now.price = old.price; now.manualUsd = old.manualUsd
+            byKey[old.key] = now
+        } else if old.origin == .spoken {
+            byKey[old.key] = old; order.append(old.key)
+        }
+    }
+    return order.compactMap { byKey[$0] }.sorted { ($0.room.rawValue, $0.kind) < ($1.room.rawValue, $1.kind) }
+}
+
+struct Policy { var listed: Double; var unpriced: Int; var advance: Double; var unlocks: Double }
+
+/// California SB 495: 60% of the contents limit, up to $350,000, paid without a list after a total loss.
+func policy(_ items: [Item], limit: Double, californiaTotalLoss: Bool) -> Policy {
+    let kept = items.filter { $0.decision == .keep }
+    let listed = kept.reduce(0) { $0 + $1.lineTotal }
+    let advance = californiaTotalLoss ? min(0.6 * limit, 350_000) : 0
+    return Policy(listed: listed, unpriced: kept.filter { $0.unitPrice == nil }.count, advance: advance, unlocks: max(0, min(listed, limit) - advance))
+}
+
+func csv(_ items: [Item], photos: [Photo]) -> String {
+    let names = Dictionary(uniqueKeysWithValues: photos.map { ($0.id, $0.name) })
+    func cell(_ s: String) -> String { s.contains(where: { ",\"\n".contains($0) }) ? "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\"" : s }
+    var rows = [["Room", "Item", "Make / model", "Quantity", "Unit replacement price (USD)", "Line total (USD)", "Price source", "Proof (photos)", "Found on"]]
+    for it in items where it.decision == .keep {
+        let mm = it.price.map { [$0.make, $0.model].filter { !$0.isEmpty }.joined(separator: " ") } ?? ""
+        rows.append([
+            it.room.rawValue, it.name, mm, String(it.count),
+            it.unitPrice.map { String(format: "%.2f", $0) } ?? "", it.lineTotal > 0 ? String(format: "%.2f", it.lineTotal) : "",
+            it.manualUsd != nil ? "Entered by owner" : (it.price?.sources.first?.uri ?? ""),
+            it.origin == .spoken ? "Owner statement" : it.photoIds.compactMap { names[$0] }.joined(separator: "; "),
+            it.devices.joined(separator: "; "),
+        ])
+    }
+    return rows.map { $0.map(cell).joined(separator: ",") }.joined(separator: "\n") + "\n"
+}

@@ -13,3 +13,15 @@ dist
 hackathon/
 evidence/
 experiments/
+
+# iOS build output
+ios/build/
+ios/*.xcodeproj/xcuserdata/
+ios/*.xcodeproj/project.xcworkspace/xcuserdata/
+ios/Afterlist/GoogleService-Info.plist
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/google-services.json
