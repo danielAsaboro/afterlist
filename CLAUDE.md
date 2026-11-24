@@ -1,30 +1,33 @@
-# Course Reader (working name)
-One line: a course-page reader that turns the figures, tables and layout OCR skips into structure a screen reader can navigate, for blind and low-vision students.
-For / Job / Done: a blind or low-vision university student using a screen reader / make tonight's reading usable tonight / they hear headings, lists, tables with headers and a described figure, in order.
-Sponsor mechanism (critical path): Firebase AI Logic hybrid inference (Web). Per page: on-device Gemini Nano first (image + JSON schema); cloud Gemini when the page is flagged hard or the on-device call throws; never cloud when the document is locked (`ONLY_ON_DEVICE`). Where each page ran comes from `response.inferenceSource` and is announced.
-In scope (v1): open PDF/image → per-page hybrid analysis → semantic reading view → model download state → per-document ledger.
-Not building: TTS/read-aloud, plain OCR export, chat, accounts, storage/sync, editing output, extension, Android (until v1 ships).
+# Afterlist (working name)
+One line: a private claim-list builder that turns a family's surviving photos into the room-by-room contents list their insurer demands, without a photo leaving the device.
+For / Job / Done: a household after a fire, flood or burglary with no inventory / build the itemized list the insurer requires / a room-by-room CSV with photo proof and approved replacement prices.
+Sponsor mechanism (critical path): Firebase AI Logic hybrid inference (Web).
+- Photos and video frames: `ONLY_ON_DEVICE`, image input, two passes (closed-list kinds → one true/false checklist call). Never a cloud fallback.
+- Spoken/typed line → fields: `PREFER_ON_DEVICE` (only the owner's own words can fall back).
+- Price one item: `ONLY_IN_CLOUD` + Google Search grounding, on an owner-drawn crop only; the crop is shown before it is sent.
+- `response.inferenceSource` shown on every result; the ledger counts bytes that left the device.
+In scope (v1): add photos/videos → on-device scan → review/merge → speak or type items → price → claim maths → CSV export; IndexedDB persistence.
+Not building: iOS, receipts/documents, background scan, automatic face blur, valuations/legal advice, accounts, PDF export.
 
-Stack: Vite + TypeScript (no framework), firebase JS SDK 13.x (`firebase/ai`, `firebase/app-check`), pdfjs-dist, vitest.
+Stack: Vite + TypeScript (no framework), firebase JS SDK 13.x (`firebase/ai`, `firebase/app-check`), vitest.
 Run: `npm run dev` (port 5174 via parent `.claude/launch.json`) · Test: `npm test` · Build: `npm run build` · Deploy: not yet (needs Daniel's yes).
-Dev URL flags (dev builds only): `?fixture` canned output, no model; `?failDevice` forces the on-device call to throw.
 
 Repo map:
-- `src/analyzer.ts` — `PageAnalyzer` seam + `routePage` (all routing rules; unit-tested).
-- `src/firebase.ts` — Firebase app, App Check, the three models, `createFirebaseAnalyzer`.
-- `src/schema.ts` — page JSON schema, shared prompt, defensive parser.
-- `src/pages.ts` — PDF/image → JPEG page images (pdf.js).
-- `src/render.ts` — structure → semantic HTML (textContent only).
-- `src/main.ts` — UI, focus, live region, ledger. `src/fixture.ts` — dev fixture.
+- `src/firebase.ts`: app, App Check, the scan/check/line/price models, device-model state.
+- `src/inventory.ts`: merge, policy maths, CSV (pure, unit-tested in `inventory.test.ts`).
+- `src/vocab.ts`: closed room and item vocabularies.
+- `src/media.ts`: photos/video frames/crops → small JPEGs in memory.
+- `src/store.ts`: IndexedDB persistence.
+- `src/main.ts`: UI.
 
 Invariants (never):
-- never send a page to the cloud when the document is locked; never fake `inferenceSource`;
-- never render model output with innerHTML; never present fixture output as a model result;
+- never send a whole photo or frame to the cloud, never fall back to cloud for a scan; only an owner-approved crop leaves;
+- never fake `inferenceSource`; never render model output with innerHTML (the Google Search suggestion is the one exception: it is isolated in a shadow root, as Google requires);
 - never commit `.env*` (except `.env.example`) or an App Check debug token;
 - never block the core UI on the model download; `initializeDeviceModel` only on a user gesture.
-SDK sharp edges: Web `PREFER_ON_DEVICE` does not retry in cloud when the on-device call throws (handled in `routePage`); on-device drops `systemInstruction`, so the prompt is in the user turn; on-device images JPEG/PNG only; 9,216-token on-device ceiling.
-Design: follow `design.md`. Accessibility first: every change keeps keyboard-only use and a correct accessibility tree.
+SDK sharp edges: Web `PREFER_ON_DEVICE` does not retry in cloud when the on-device call throws; on-device drops `systemInstruction`; on-device images JPEG/PNG only; 9,216-token ceiling.
+Design: follow `design.md` tokens; provenance colours (`--device`, `--cloud`) mean only where something ran.
 Rules that disqualify: AI Logic must be really called; App Check on; public repo with licence at submission; no secrets/PII.
-Evidence: a claim is done only with proof recorded in the private parent `../hackathon/`; fixture output is never evidence.
+Evidence: a claim is done only with proof recorded in the private parent `../hackathon/`.
 Forbidden artifacts: plans, research, notes live in `../hackathon/` (outside this repo). Never copy them in.
-Docs: https://firebase.google.com/docs/ai-logic/hybrid/web/get-started.md.txt · .../generate-structured-output.md.txt · .../configuration-options.md.txt
+Docs: https://firebase.google.com/docs/ai-logic/hybrid/web/get-started.md.txt
