@@ -47,6 +47,11 @@
             <button type="button" id="mic" hidden aria-label="Speak" aria-pressed="false">Speak</button>
             <button type="submit">Add</button>
           </form>
+          <div class="devices">
+            <button type="button" id="share">Share list to another device</button>
+            <label class="button" for="import">Add a list from another device</label>
+            <input type="file" id="import" accept="application/json,.json" class="visually-hidden" />
+          </div>
           <div id="items"></div>
 
           <section class="claim" aria-labelledby="claim-title">

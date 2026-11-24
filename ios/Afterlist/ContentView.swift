@@ -94,6 +94,7 @@ struct ContentView: View {
                     LabeledContent("Sent to cloud", value: ByteCountFormatter.string(fromByteCount: Int64(model.sent.reduce(0) { $0 + $1.bytes }), countStyle: .file))
                     if model.sent.isEmpty { Text("No photo has left this iPhone").font(.footnote).foregroundStyle(.secondary) }
                     ForEach(model.sent) { s in Text("\(s.what) · \(ByteCountFormatter.string(fromByteCount: Int64(s.bytes), countStyle: .file))").font(.footnote) }
+                    ShareLink(item: model.sharedURL()) { Label("Share list to another device", systemImage: "iphone.and.arrow.forward") }
                     Button("Delete everything from this iPhone", role: .destructive) { confirmWipe = true }
                 }
             }

@@ -162,3 +162,5 @@ dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 #crop-preview { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--radius); }
 .crop-actions { display: grid; gap: var(--s3); align-content: start; }
 #price-result { margin: 0; font-weight: 700; }
+.devices { display: flex; gap: var(--s2); flex-wrap: wrap; }
+.devices button, .devices label.button { font-size: 0.8rem; min-height: 36px; padding: var(--s1) var(--s3); }

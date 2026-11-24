@@ -154,6 +154,10 @@ fun App(vm: AppViewModel = viewModel()) {
                 Row { Text("Read on this phone"); Spacer(Modifier.weight(1f)); Text("${vm.photos.count { it.status == "done" }} photos") }
                 Row { Text("Sent to cloud"); Spacer(Modifier.weight(1f)); Text(bytes(vm.sent.sumOf { it.bytes })) }
                 if (vm.sent.isEmpty()) Text("No photo has left this phone", fontSize = 12.sp)
+                OutlinedButton(onClick = {
+                    val uri = FileProvider.getUriForFile(ctx, "app.afterlist.files", vm.sharedFile())
+                    ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("application/json").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share list"))
+                }) { Text("Share list to another device") }
                 vm.sent.forEach { Text("${it.what} · ${bytes(it.bytes)}", fontSize = 12.sp) }
                 TextButton(onClick = { confirmWipe = true }) { Text("Delete everything from this phone", color = MaterialTheme.colorScheme.error) }
             }

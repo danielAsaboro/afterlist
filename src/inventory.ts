@@ -40,7 +40,7 @@ export interface Item {
   decision: 'pending' | 'keep' | 'reject';
   price?: Price;
   manualUsd?: number;
-  origin: 'photo' | 'spoken';
+  origin: 'photo' | 'spoken' | 'shared';
 }
 
 export const itemKey = (room: string, kind: string, label?: string) => `${room}|${kind}|${label ?? ''}`.toLowerCase();
@@ -77,6 +77,39 @@ export function mergeItems(photos: Photo[], previous: Item[]): Item[] {
     }
   }
   return [...byKey.values()].sort((a, b) => a.room.localeCompare(b.room) || a.kind.localeCompare(b.kind));
+}
+
+/** A list shared from another device: item fields only, never photos. */
+export interface SharedList { app: 'afterlist'; version: 1; device: string; items: Item[] }
+
+export function toShared(items: Item[], device: string): SharedList {
+  return { app: 'afterlist', version: 1, device, items: items.filter((i) => i.decision !== 'reject').map((i) => ({ ...i, photoIds: i.photoIds.map((id) => `${device}:${id}`), devices: i.devices.length ? i.devices : [device] })) };
+}
+
+export function parseShared(json: string): SharedList {
+  const s = JSON.parse(json) as SharedList;
+  if (s?.app !== 'afterlist' || !Array.isArray(s.items)) throw new Error('Not an Afterlist file');
+  return s;
+}
+
+/**
+ * Lists from other devices are kept apart and combined for display, so a re-scan here never drops them.
+ * Same room + kind (+ name): one item; count is the largest; devices and photo proof add up.
+ */
+export function combine(local: Item[], shared: Item[]): Item[] {
+  const out = new Map(local.map((i) => [i.key, { ...i, devices: [...i.devices], photoIds: [...i.photoIds] }]));
+  for (const s of shared) {
+    const it = out.get(s.key);
+    if (!it) { out.set(s.key, { ...s, origin: s.origin === 'spoken' ? 'spoken' : 'shared' }); continue; }
+    it.count = Math.max(it.count, s.count);
+    for (const d of s.devices) if (!it.devices.includes(d)) it.devices.push(d);
+    for (const id of s.photoIds) if (!it.photoIds.includes(id)) it.photoIds.push(id);
+    it.confirmed = it.confirmed || s.confirmed;
+    if (it.decision === 'pending') it.decision = s.decision;
+    it.price ??= s.price;
+    it.manualUsd ??= s.manualUsd;
+  }
+  return [...out.values()].sort((a, b) => a.room.localeCompare(b.room) || a.kind.localeCompare(b.kind));
 }
 
 export const unitPrice = (it: Item) => it.manualUsd ?? it.price?.usd;
@@ -121,7 +154,7 @@ export function toCsv(items: Item[], photos: Photo[]): string {
       it.room, it.label ?? it.kind, mm, String(it.count),
       unitPrice(it)?.toFixed(2) ?? '', lineTotal(it) ? lineTotal(it).toFixed(2) : '',
       it.manualUsd !== undefined ? 'Entered by owner' : it.price?.sources[0]?.uri ?? '',
-      it.origin === 'spoken' ? 'Owner statement' : it.photoIds.map((id) => names.get(id)).join('; '),
+      it.origin === 'spoken' ? 'Owner statement' : it.photoIds.map((id) => names.get(id) ?? id).join('; '),
       it.devices.join('; '),
     ]);
   }

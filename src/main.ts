@@ -2,7 +2,7 @@ import '@fontsource/atkinson-hyperlegible-next/400.css';
 import '@fontsource/atkinson-hyperlegible-next/700.css';
 import './style.css';
 import { availability, cloudConfigured, initializeDeviceModel, parseLine, priceItem, scanPhoto, type Availability } from './firebase';
-import { itemKey, lineTotal, mergeItems, policy, toCsv, unitPrice, type Item, type Photo } from './inventory';
+import { combine, itemKey, lineTotal, mergeItems, parseShared, policy, toCsv, toShared, unitPrice, type Item, type Photo } from './inventory';
 import { cropToJpeg, imageFileToJpeg, videoFrames } from './media';
 import { ROOMS, isKind, type Room } from './vocab';
 import { load, save } from './store';
@@ -22,6 +22,11 @@ const DEVICE = (navigator as unknown as { userAgentData?: { mobile?: boolean } }
 // ---------- state ----------
 let photos: Photo[] = [];
 let items: Item[] = [];
+/** Lists shared from other devices: item fields only, never photos. */
+let shared: Item[] = [];
+const view = () => combine(items, shared);
+/** Decisions and prices apply to every copy of an item, here and from other devices. */
+const eachCopy = (key: string, f: (i: Item) => void) => { for (const i of [...items, ...shared]) if (i.key === key) f(i); };
 const base64ById = new Map<string, string>();
 const sent: { what: string; bytes: number }[] = [];
 let seq = 0;
@@ -215,7 +220,7 @@ $('crop-stage').addEventListener('pointermove', (e) => {
 $('crop-stage').addEventListener('pointerup', () => { dragFrom = null; });
 
 function openPrice(it: Item) {
-  const photo = photos.find((p) => p.id === it.photoIds[0]);
+  const photo = photos.find((p) => it.photoIds.includes(p.id));
   if (!photo) return;
   pricing = it;
   $('price-title').textContent = `Price: ${it.label ?? it.kind}`;
@@ -239,8 +244,10 @@ $('crop-send').addEventListener('click', async () => {
     const it = pricing;
     const r = await priceItem(b64, it.kind, it.label);
     sent.push({ what: `Crop of ${it.label ?? it.kind}`, bytes: r.bytesSent });
-    it.price = { make: r.make, model: r.model, usd: r.usd, sources: r.sources, source: r.source, bytesSent: r.bytesSent };
-    if (it.decision === 'pending') it.decision = 'keep';
+    eachCopy(it.key, (i) => {
+      i.price = { make: r.make, model: r.model, usd: r.usd, sources: r.sources, source: r.source, bytesSent: r.bytesSent };
+      if (i.decision === 'pending') i.decision = 'keep';
+    });
     $('price-result').textContent = `${[r.make, r.model].filter(Boolean).join(' ') || it.kind}: ${usd(r.usd)}`;
     if (r.searchHtml) {
       // Google Search suggestions must be shown with grounded results; isolate their markup.
@@ -262,7 +269,7 @@ const caInput = $<HTMLInputElement>('ca');
 limitInput.addEventListener('input', () => render());
 caInput.addEventListener('change', () => render());
 $('export').addEventListener('click', () => {
-  const blob = new Blob([toCsv(items, photos)], { type: 'text/csv' });
+  const blob = new Blob([toCsv(view(), photos)], { type: 'text/csv' });
   const a = el('a', { href: URL.createObjectURL(blob), download: 'contents-list.csv' });
   a.click();
   URL.revokeObjectURL(a.href);
@@ -272,6 +279,29 @@ $('wipe').addEventListener('click', async () => {
   if (!confirm('Delete every photo, item and price from this device?')) return;
   await save('v1', null);
   location.reload();
+});
+
+$('share').addEventListener('click', () => {
+  const blob = new Blob([JSON.stringify(toShared(items, DEVICE), null, 1)], { type: 'application/json' });
+  const a = el('a', { href: URL.createObjectURL(blob), download: 'afterlist-items.json' });
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+const importInput = $<HTMLInputElement>('import');
+importInput.addEventListener('change', async () => {
+  const f = importInput.files?.[0];
+  importInput.value = '';
+  if (!f) return;
+  try {
+    const list = parseShared(await f.text());
+    shared = [...shared.filter((i) => !i.devices.includes(list.device)), ...list.items];
+    $('open').hidden = true;
+    $('work').hidden = false;
+    announce(`Added ${list.items.length} items from ${list.device}.`);
+    render();
+  } catch (e) {
+    announce(`Couldn’t add that file: ${(e as Error).message}`);
+  }
 });
 
 // ---------- render ----------
@@ -298,13 +328,13 @@ function photoCard(p: Photo) {
 
 function itemRow(it: Item) {
   const name = it.label ?? it.kind;
-  const evidence = it.origin === 'spoken' ? 'From memory' : `${it.photoIds.length} photo${it.photoIds.length > 1 ? 's' : ''}${it.devices.length > 1 ? ` · ${it.devices.length} devices` : ''}`;
+  const evidence = it.origin === 'spoken' ? 'From memory' : it.origin === 'shared' ? `From ${it.devices.join(', ')}` : `${it.photoIds.length} photo${it.photoIds.length > 1 ? 's' : ''}${it.devices.length > 1 ? ` · ${it.devices.length} devices` : ''}`;
   const keep = el('button', { type: 'button', className: it.decision === 'keep' ? 'on' : '' }, 'Keep');
   keep.setAttribute('aria-pressed', String(it.decision === 'keep'));
-  keep.addEventListener('click', () => { it.decision = it.decision === 'keep' ? 'pending' : 'keep'; render(); });
+  keep.addEventListener('click', () => { const d = it.decision === 'keep' ? 'pending' : 'keep'; eachCopy(it.key, (i) => (i.decision = d)); render(); });
   const reject = el('button', { type: 'button', className: it.decision === 'reject' ? 'on' : '' }, 'Not ours');
   reject.setAttribute('aria-pressed', String(it.decision === 'reject'));
-  reject.addEventListener('click', () => { it.decision = it.decision === 'reject' ? 'pending' : 'reject'; render(); });
+  reject.addEventListener('click', () => { const d = it.decision === 'reject' ? 'pending' : 'reject'; eachCopy(it.key, (i) => (i.decision = d)); render(); });
 
   const priceCell = el('div', { className: 'price-cell' });
   if (it.price) {
@@ -314,9 +344,9 @@ function itemRow(it: Item) {
   }
   const manual = el('input', { inputMode: 'numeric', value: it.manualUsd?.toString() ?? '', placeholder: '$' });
   manual.setAttribute('aria-label', `Your price for ${name}`);
-  manual.addEventListener('change', () => { const v = Number(manual.value.replace(/[^0-9.]/g, '')); it.manualUsd = manual.value && v > 0 ? v : undefined; render(); });
+  manual.addEventListener('change', () => { const v = Number(manual.value.replace(/[^0-9.]/g, '')); eachCopy(it.key, (i) => (i.manualUsd = manual.value && v > 0 ? v : undefined)); render(); });
   priceCell.append(manual);
-  if (it.photoIds.length && cloudConfigured) {
+  if (it.photoIds.some((id) => base64ById.has(id)) && cloudConfigured) {
     const b = el('button', { type: 'button' }, it.price ? 'Re-price' : 'Price');
     b.addEventListener('click', () => openPrice(it));
     priceCell.append(b);
@@ -342,6 +372,7 @@ function persist() {
       photos: photos.map((p) => ({ ...p, url: '', status: p.status === 'scanning' ? 'waiting' : p.status })),
       jpegs: [...base64ById],
       items,
+      shared,
       sent,
       roomSetByUser: [...roomSetByUser],
       limit: limitInput.value,
@@ -363,7 +394,7 @@ function render() {
   $('rooms').replaceChildren(...[...byRoom].map(([room, ps]) => el('section', { className: 'room' }, el('h3', {}, `${room} · ${ps.length}`), el('div', { className: 'grid' }, ...ps.map(photoCard)))));
 
   // Items by room.
-  const visible = items;
+  const visible = view();
   $('list-count').textContent = visible.length ? `${visible.filter((i) => i.decision === 'keep').length} kept of ${visible.length}` : '';
   const itemsByRoom = new Map<string, Item[]>();
   for (const it of visible) itemsByRoom.set(it.room, [...(itemsByRoom.get(it.room) ?? []), it]);
@@ -371,7 +402,7 @@ function render() {
 
   // Claim maths.
   const limit = Number(limitInput.value.replace(/[^0-9.]/g, '')) || 0;
-  const pr = policy(items, limit, caInput.checked);
+  const pr = policy(visible, limit, caInput.checked);
   $('t-listed').textContent = usd(pr.listed);
   $('t-advance-row').hidden = !caInput.checked;
   $('t-advance').textContent = usd(pr.advance);
@@ -384,14 +415,15 @@ function render() {
   $('l-sent').replaceChildren(...(sent.length ? sent.map((s) => el('li', {}, `${s.what} · ${bytes(s.bytes)}`)) : [el('li', {}, 'No photo has left this device')]));
 }
 
-interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; sent: typeof sent; roomSetByUser: string[]; limit: string; ca: boolean }
+interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; shared?: Item[]; sent: typeof sent; roomSetByUser: string[]; limit: string; ca: boolean }
 async function restore() {
   const st = await load<Saved>('v1');
-  if (!st?.photos?.length && !st?.items?.length) return;
+  if (!st?.photos?.length && !st?.items?.length && !st?.shared?.length) return;
   seq = st.seq;
   for (const [id, b64] of st.jpegs) base64ById.set(id, b64);
   photos = st.photos.map((p) => ({ ...p, url: base64ById.has(p.id) ? `data:image/jpeg;base64,${base64ById.get(p.id)}` : '' }));
   items = st.items;
+  shared = st.shared ?? [];
   sent.push(...st.sent);
   st.roomSetByUser.forEach((id) => roomSetByUser.add(id));
   limitInput.value = st.limit;

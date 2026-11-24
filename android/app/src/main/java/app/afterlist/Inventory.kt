@@ -1,9 +1,10 @@
 package app.afterlist
 
+import com.google.gson.annotations.SerializedName
 import kotlin.math.max
 import kotlin.math.min
 
-enum class Source { ON_DEVICE, IN_CLOUD }
+enum class Source { @SerializedName("on_device") ON_DEVICE, @SerializedName("in_cloud") IN_CLOUD }
 
 data class Found(val kind: String, val count: Int)
 
@@ -90,3 +91,11 @@ fun toCsv(items: List<Item>, photos: List<Photo>): String {
     }
     return rows.joinToString("\n") { r -> r.joinToString(",") { cell(it) } } + "\n"
 }
+
+/** Same file format as the web app: item fields only, never photos. */
+data class SharedList(val app: String = "afterlist", val version: Int = 1, val device: String, val items: List<Item>)
+
+fun toShared(items: List<Item>, device: String) = SharedList(
+    device = device,
+    items = items.filter { it.decision != "reject" }.map { it.copy(photoIds = it.photoIds.map { id -> "$device:$id" }, devices = it.devices.ifEmpty { listOf(device) }) },
+)

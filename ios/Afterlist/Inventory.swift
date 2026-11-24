@@ -105,3 +105,15 @@ func csv(_ items: [Item], photos: [Photo]) -> String {
     }
     return rows.map { $0.map(cell).joined(separator: ",") }.joined(separator: "\n") + "\n"
 }
+
+/// Same file format as the web app: item fields only, never photos.
+struct SharedList: Codable { var app = "afterlist"; var version = 1; var device: String; var items: [Item] }
+
+func sharedList(_ items: [Item], device: String) -> SharedList {
+    SharedList(device: device, items: items.filter { $0.decision != .reject }.map {
+        var i = $0
+        i.photoIds = i.photoIds.map { "\(device):\($0)" }
+        if i.devices.isEmpty { i.devices = [device] }
+        return i
+    })
+}

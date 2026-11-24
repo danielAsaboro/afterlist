@@ -147,6 +147,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun policyResult() = policy(items, limit, californiaTotalLoss)
 
+    fun sharedFile(): File = File(getApplication<Application>().cacheDir, "afterlist-items.json").apply { writeText(Gson().toJson(toShared(items, device))) }
+
     fun exportFile(): File = File(getApplication<Application>().cacheDir, "contents-list.csv").apply { writeText(toCsv(items, photos)) }
 
     fun wipe() {

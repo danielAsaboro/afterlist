@@ -149,6 +149,12 @@ final class AppModel {
 
     var policyResult: Policy { policy(items, limit: limit, californiaTotalLoss: californiaTotalLoss) }
 
+    func sharedURL() -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("afterlist-items.json")
+        try? JSONEncoder().encode(sharedList(items, device: device)).write(to: url)
+        return url
+    }
+
     func exportURL() -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("contents-list.csv")
         try? csv(items, photos: photos).write(to: url, atomically: true, encoding: .utf8)

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mergeItems, policy, toCsv, type Item, type Photo } from './inventory';
+import { combine, mergeItems, parseShared, policy, toCsv, toShared, type Item, type Photo } from './inventory';
 
 const photo = (id: string, room: Photo['room'], found: Photo['found'], device = 'This laptop'): Photo => ({ id, name: `${id}.jpg`, url: '', room, device, status: 'done', found });
 
@@ -64,5 +64,21 @@ describe('toCsv', () => {
     const csv = toCsv(items, [photo('a', 'living room', [])]);
     expect(csv.split('\n')).toHaveLength(3);
     expect(csv).toContain('"Rug, wool"');
+  });
+});
+
+describe('sharing between devices', () => {
+  it('merges the same couch from a phone into one item seen on two devices, and keeps phone-only items', () => {
+    const laptop = mergeItems([photo('a', 'living room', [{ kind: 'sofa', count: 1, confirmed: true }])], []);
+    const phone = mergeItems([photo('a', 'living room', [{ kind: 'sofa', count: 2, confirmed: true }, { kind: 'piano', count: 1, confirmed: true }], 'Phone')], []);
+    phone.find((i) => i.kind === 'piano')!.decision = 'keep';
+    const shared = parseShared(JSON.stringify(toShared(phone, 'Phone')));
+    const all = combine(laptop, shared.items);
+    const sofa = all.find((i) => i.kind === 'sofa')!;
+    expect(sofa).toMatchObject({ count: 2, devices: ['This laptop', 'Phone'], photoIds: ['a', 'Phone:a'] });
+    expect(all.find((i) => i.kind === 'piano')).toMatchObject({ origin: 'shared', decision: 'keep' });
+  });
+  it('rejects files that are not Afterlist lists', () => {
+    expect(() => parseShared('{"hello":1}')).toThrow('Not an Afterlist file');
   });
 });
