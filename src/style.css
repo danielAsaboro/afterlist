@@ -102,7 +102,7 @@ label.button:hover { border-color: var(--ink-2); }
 .card.waiting img { opacity: 0.55; }
 .card.scanning img { opacity: 0.8; outline: 3px solid var(--device); outline-offset: -3px; }
 .card figcaption { padding: var(--s3); display: grid; gap: var(--s2); }
-.card-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
+.card-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); flex-wrap: wrap; }
 .card select { font: inherit; font-size: 0.8rem; color: var(--ink); background: var(--paper); border: 1px solid var(--rule); border-radius: var(--radius); padding: 2px var(--s1); text-transform: capitalize; }
 .chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s1); }
 .chips li { font-size: 0.78rem; padding: 1px var(--s2); border-radius: 999px; background: var(--paper); border: 1px solid var(--rule); }
@@ -120,12 +120,14 @@ label.button:hover { border-color: var(--ink-2); }
 #mic[aria-pressed='true'] { border-color: var(--failed); color: var(--failed); }
 .item-room h3 { font-size: 0.85rem; text-transform: capitalize; color: var(--ink-2); margin: 0 0 var(--s2); }
 .item-room ul { list-style: none; margin: 0 0 var(--s4); padding: 0; display: grid; gap: var(--s2); }
-.item { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--radius); padding: var(--s3); display: grid; gap: var(--s2); }
+.item { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--radius); padding: var(--s2) var(--s3); display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s1) var(--s3); align-items: center; }
+.item .price-cell { grid-column: 1 / -1; }
+.item.pending .price-cell, .item.reject .price-cell { display: none; }
 .item.reject { opacity: 0.5; }
 .item.keep { border-left: 3px solid var(--ink); }
-.item-main { display: flex; align-items: baseline; gap: var(--s3); }
+.item-main { display: flex; align-items: baseline; gap: var(--s2); flex-wrap: wrap; min-width: 0; }
 .item-name { font-weight: 700; text-transform: capitalize; }
-.line-total { margin-left: auto; font-variant-numeric: tabular-nums; font-weight: 700; }
+.line-total { margin-left: auto; padding-left: var(--s2); font-variant-numeric: tabular-nums; font-weight: 700; }
 .item-actions { display: flex; gap: var(--s2); }
 .item-actions button, .price-cell button { min-height: 36px; padding: var(--s1) var(--s3); font-size: 0.8rem; }
 .item-actions button.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
