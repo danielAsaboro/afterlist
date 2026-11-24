@@ -2,7 +2,8 @@ import '@fontsource/atkinson-hyperlegible-next/400.css';
 import '@fontsource/atkinson-hyperlegible-next/700.css';
 import './style.css';
 import { availability, cloudConfigured, identifyItem, initializeDeviceModel, parseLine, readLabel, scanPhoto, type Availability, type Candidate, type Identified } from './firebase';
-import { combine, itemKey, lineTotal, mergeItems, parseShared, policy, toCsv, toShared, unitPrice, type Item, type Photo } from './inventory';
+import { combine, itemKey, lineTotal, mergeItems, parseShared, policy, toCsv, toShared, unitPrice, type Item, type Photo, type Seen } from './inventory';
+import { pairKey } from './group';
 import { cropToJpeg, imageFileToJpeg, videoFrames } from './media';
 import { ROOMS, isKind, type Room } from './vocab';
 import { load, save } from './store';
@@ -28,6 +29,9 @@ const view = () => combine(items, shared);
 /** Decisions and prices apply to every copy of an item, here and from other devices. */
 const eachCopy = (key: string, f: (i: Item) => void) => { for (const i of [...items, ...shared]) if (i.key === key) f(i); };
 const base64ById = new Map<string, string>();
+/** The owner's answers to "Same one?", by pair of sightings. */
+let answers: Record<string, boolean> = {};
+const remerge = () => { items = mergeItems(photos, items, answers); };
 const sent: { what: string; bytes: number }[] = [];
 let seq = 0;
 
@@ -111,10 +115,12 @@ async function pump() {
         const r = await scanPhoto(base64ById.get(p.id)!);
         Object.assign(p, { status: 'done', ms: r.ms, source: r.source, found: r.found });
         if (!roomSetByUser.has(p.id)) p.room = r.room;
+        // Boxes and embeddings to tell objects apart across photos; a failure only loses the grouping.
+        try { p.sightings = await (await import('./objects')).findObjectsAt(p.id, p.url); } catch { p.sightings = []; }
       } catch (e) {
         Object.assign(p, { status: 'failed', error: (e as Error).message });
       }
-      items = mergeItems(photos, items);
+      remerge();
       render();
     }
   } finally {
@@ -135,7 +141,7 @@ $('say').addEventListener('submit', async (e) => {
     const r = await parseLine(line, false);
     const kind = isKind(r.kind) ? r.kind : 'other';
     const key = itemKey(r.room, kind, r.name);
-    items = mergeItems(photos, [...items.filter((i) => i.key !== key), { key, room: r.room, kind, label: r.name, count: r.count, photoIds: [], devices: [DEVICE], confirmed: true, decision: 'keep', origin: 'spoken' }]);
+    items = mergeItems(photos, [...items.filter((i) => i.key !== key), { key, room: r.room, kind, label: r.name, count: r.count, photoIds: [], devices: [DEVICE], confirmed: true, decision: 'keep', origin: 'spoken' }], answers);
     if (r.bytesSent) sent.push({ what: `Your words: “${line}”`, bytes: r.bytesSent });
     sayInput.value = '';
     announce(`Added ${r.name} to ${r.room}.`);
@@ -365,7 +371,7 @@ function photoCard(p: Photo) {
   const sel = el('select');
   sel.setAttribute('aria-label', `Room for ${p.name}`);
   for (const r of ROOMS) sel.append(el('option', { value: r, selected: r === p.room }, r));
-  sel.addEventListener('change', () => { p.room = sel.value as Room; roomSetByUser.add(p.id); items = mergeItems(photos, items); render(); });
+  sel.addEventListener('change', () => { p.room = sel.value as Room; roomSetByUser.add(p.id); remerge(); render(); });
   const status = p.status === 'done' ? tag(p.source, p.ms) : el('span', { className: `tag ${p.status === 'failed' ? 'failed' : ''}` }, p.status === 'failed' ? `Not read: ${p.error ?? ''}` : p.status === 'scanning' ? 'Reading…' : deviceReady ? 'Waiting' : 'Needs on-device model');
   return el('figure', { className: `card ${p.status}` },
     p.url ? el('img', { src: p.url, alt: '', loading: 'lazy' }) : el('div', { className: 'noimg' }),
@@ -379,6 +385,11 @@ function photoCard(p: Photo) {
 function itemRow(it: Item) {
   const name = it.label ?? it.kind;
   const evidence = it.origin === 'spoken' ? 'From memory' : it.origin === 'shared' ? `From ${it.devices.join(', ')}` : `${it.photoIds.length} photo${it.photoIds.length > 1 ? 's' : ''}${it.devices.length > 1 ? ` · ${it.devices.length} devices` : ''}`;
+  const objects = it.objects && (it.objects.length > 1 || it.unsure?.length)
+    ? el('ul', { className: 'objects' }, ...it.objects.map((o, n) => el('li', {}, thumb(o[0], `${name} ${n + 1}`), el('span', { className: 'muted' }, o.length > 1 ? `in ${o.length} photos` : '1 photo'))))
+    : null;
+  const ask = it.unsure?.[0];
+  const same = ask ? sameOne(name, ask.a, ask.b) : null;
   const keep = el('button', { type: 'button', className: it.decision === 'keep' ? 'on' : '' }, 'Keep');
   keep.setAttribute('aria-pressed', String(it.decision === 'keep'));
   keep.addEventListener('click', () => { const d = it.decision === 'keep' ? 'pending' : 'keep'; eachCopy(it.key, (i) => (i.decision = d)); render(); });
@@ -414,7 +425,39 @@ function itemRow(it: Item) {
       unitPrice(it) !== undefined ? el('span', { className: 'line-total' }, usd(lineTotal(it))) : null,
     ),
     el('div', { className: 'item-actions' }, keep, reject),
+    objects,
+    same,
     priceCell,
+  );
+}
+
+/** A crop of where something was seen, drawn on this device. */
+const thumbs = new Map<string, string>();
+function thumb(s: Seen, alt: string) {
+  const img = el('img', { className: 'thumb', alt, width: 56, height: 56 });
+  const url = photos.find((p) => p.id === s.photoId)?.url;
+  if (thumbs.has(s.id)) img.src = thumbs.get(s.id)!;
+  else if (url) void (async () => {
+    const i = new Image(); i.src = url; await i.decode();
+    const W = i.naturalWidth, H = i.naturalHeight;
+    const b64 = await cropToJpeg(url, { x: s.box.x * W, y: s.box.y * H, w: s.box.w * W, h: s.box.h * H });
+    thumbs.set(s.id, `data:image/jpeg;base64,${b64}`);
+    img.src = thumbs.get(s.id)!;
+  })().catch(() => {});
+  return img;
+}
+
+function sameOne(name: string, a: Seen, b: Seen) {
+  const answer = (v: boolean) => { answers[pairKey(a.id, b.id)] = v; remerge(); render(); };
+  const yes = el('button', { type: 'button' }, 'Same');
+  yes.addEventListener('click', () => answer(true));
+  const no = el('button', { type: 'button' }, 'Different');
+  no.addEventListener('click', () => answer(false));
+  return el('div', { className: 'same-one' },
+    el('span', {}, `Same ${name}?`),
+    thumb(a, `${name}, ${photos.find((p) => p.id === a.photoId)?.name ?? ''}`),
+    thumb(b, `${name}, ${photos.find((p) => p.id === b.photoId)?.name ?? ''}`),
+    yes, no,
   );
 }
 
@@ -431,6 +474,7 @@ function persist() {
       shared,
       sent,
       roomSetByUser: [...roomSetByUser],
+      answers,
       limit: limitInput.value,
       ca: caInput.checked,
     });
@@ -476,7 +520,7 @@ function render() {
   $('l-sent').replaceChildren(...(sent.length ? sent.map((s) => el('li', {}, `${s.what} · ${bytes(s.bytes)}`)) : [el('li', {}, 'No photo has left this device')]));
 }
 
-interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; shared?: Item[]; sent: typeof sent; roomSetByUser: string[]; limit: string; ca: boolean }
+interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; shared?: Item[]; sent: typeof sent; roomSetByUser: string[]; answers?: Record<string, boolean>; limit: string; ca: boolean }
 async function restore() {
   const st = await load<Saved>('v1');
   if (!st?.photos?.length && !st?.items?.length && !st?.shared?.length) return;
@@ -487,6 +531,8 @@ async function restore() {
   shared = st.shared ?? [];
   sent.push(...st.sent);
   st.roomSetByUser.forEach((id) => roomSetByUser.add(id));
+  answers = st.answers ?? {};
+  remerge();
   limitInput.value = st.limit;
   caInput.checked = st.ca;
   $('open').hidden = true;

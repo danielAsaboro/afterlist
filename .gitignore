@@ -25,3 +25,6 @@ android/build/
 android/app/build/
 android/local.properties
 android/app/google-services.json
+
+# MediaPipe runtime, copied from node_modules by `npm run mediapipe`
+public/mediapipe/vision_wasm_*

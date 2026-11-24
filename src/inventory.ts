@@ -1,4 +1,5 @@
 import type { Room } from './vocab';
+import { DETECTOR_KINDS, SURE, group, type Box, type Sighting } from './group';
 
 export type Source = 'on_device' | 'in_cloud';
 
@@ -16,7 +17,12 @@ export interface Photo {
   error?: string;
   /** Kinds found in this photo with their count; confirmed=false means listed but not checked. */
   found: { kind: string; count: number; confirmed: boolean }[];
+  /** Object boxes with embeddings, from the on-device detector. Never leave the device. */
+  sightings?: Sighting[];
 }
+
+/** Where one real object was seen: a box in a photo. */
+export interface Seen { id: string; photoId: string; box: Box }
 
 export interface Price {
   make: string;
@@ -45,6 +51,10 @@ export interface Item {
   price?: Price;
   manualUsd?: number;
   origin: 'photo' | 'spoken' | 'shared';
+  /** One entry per real object told apart across photos; each lists where it was seen, best view first. */
+  objects?: Seen[][];
+  /** Two views that may be the same object; the owner settles it. */
+  unsure?: { a: Seen; b: Seen; sim: number }[];
 }
 
 export const itemKey = (room: string, kind: string, label?: string) => `${room}|${kind}|${label ?? ''}`.toLowerCase();
@@ -52,11 +62,13 @@ export const itemKey = (room: string, kind: string, label?: string) => `${room}|
 /**
  * Merge per-photo findings into one list.
  * The same kind in the same room across many photos is one item (the couch in 14 photos is one couch);
- * its count is the largest count seen in any single photo, not the sum.
+ * its count is the largest count seen in any single photo, not the sum,
+ * unless the detector tells more objects apart across photos (two different chairs in two photos are two).
  * Spoken or typed items and user decisions survive a re-merge.
  */
-export function mergeItems(photos: Photo[], previous: Item[]): Item[] {
+export function mergeItems(photos: Photo[], previous: Item[], answers: Record<string, boolean> = {}): Item[] {
   const byKey = new Map<string, Item>();
+  const sightings = new Map<string, Sighting[]>();
   for (const p of photos) {
     if (p.status !== 'done') continue;
     for (const f of p.found) {
@@ -69,6 +81,25 @@ export function mergeItems(photos: Photo[], previous: Item[]): Item[] {
       it.confirmed = it.confirmed || f.confirmed || it.photoIds.length >= 2;
       byKey.set(key, it);
     }
+    // Each box goes to the first kind it can stand for that this photo's scan also found.
+    const kinds = new Set(p.found.map((f) => f.kind));
+    for (const s of p.sightings ?? []) {
+      const kind = DETECTOR_KINDS[s.label]?.find((k) => kinds.has(k));
+      if (!kind) continue;
+      const key = itemKey(p.room, kind);
+      sightings.set(key, [...(sightings.get(key) ?? []), s]);
+    }
+  }
+  const seen = (s: Sighting): Seen => ({ id: s.id, photoId: s.photoId, box: s.box });
+  for (const [key, list] of sightings) {
+    const it = byKey.get(key)!;
+    const g = group(list, answers);
+    // A faint box seen once is too weak to add an object; seen twice, or clearly once, it counts.
+    it.objects = g.groups.filter((x) => x.length > 1 || x[0].score >= SURE).map((x) => x.map(seen));
+    it.unsure = g.unsure.map((u) => ({ a: seen(u.a), b: seen(u.b), sim: u.sim }));
+    // Told-apart objects can raise the count above any single photo's, never lower it.
+    it.count = Math.max(it.count, it.objects.length);
+    it.confirmed = true;
   }
   for (const old of previous) {
     const now = byKey.get(old.key);
