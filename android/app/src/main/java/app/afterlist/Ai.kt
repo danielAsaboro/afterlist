@@ -57,7 +57,7 @@ object Ai {
     private val scanSchema = Schema.obj(
         mapOf(
             "room" to Schema.enumeration(ROOMS),
-            "items" to Schema.array(Schema.obj(mapOf("kind" to Schema.enumeration(KINDS), "count" to Schema.integer())), maxItems = 20),
+            "kinds" to Schema.array(Schema.enumeration(KINDS), maxItems = 25),
         )
     )
 
@@ -71,37 +71,32 @@ object Ai {
 
     private fun checklistModel(kinds: List<String>) = ai.generativeModel(
         modelName = BuildConfig.CLOUD_MODEL,
-        generationConfig = generationConfig { responseMimeType = "application/json"; responseSchema = Schema.obj(kinds.associateWith { Schema.boolean() }) },
+        generationConfig = generationConfig { responseMimeType = "application/json"; responseSchema = Schema.obj(kinds.associateWith { Schema.integer() }) },
         onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_ON_DEVICE),
     )
 
     suspend fun status(): OnDeviceModelStatus? = scanModel.onDeviceExtension?.checkStatus()
     fun download(): Flow<com.google.firebase.ai.DownloadStatus>? = scanModel.onDeviceExtension?.download()
 
-    const val SCAN_PROMPT = "This is a photo of a room in someone's home. For each kind of belonging you can clearly see, give its kind from the list and how many. Only things a home insurance contents claim would include; not walls, windows, floors or built-in fixtures such as sinks, toilets, bathtubs or fitted cabinets. Do not guess at things you cannot see. Also say which room it is."
-    const val CHECK_PROMPT = "For each kind of thing, answer true only if it is clearly visible in this photo, otherwise false."
+    const val SCAN_PROMPT = "This is a photo of a room in someone's home. List each kind of belonging you can clearly see, from the list. Only things a home insurance contents claim would include; not walls, windows, floors or built-in fixtures such as sinks, toilets, bathtubs or fitted cabinets. Do not guess at things you cannot see. Also say which room it is."
+    const val COUNT_PROMPT = "For each kind of thing, how many can you clearly see in this photo? Use 0 if it is not clearly visible."
 
     data class ScanResult(val room: String, val found: List<Found>, val ms: Long)
 
-    /** Two passes, as on web and iOS: closed-list kinds, then one true/false checklist call. */
+    /** Two passes, as on web and iOS: list kinds from the closed vocabulary, then count each one (0 drops it). */
     suspend fun scan(bitmap: Bitmap): ScanResult {
         val t0 = System.currentTimeMillis()
         val r = scanModel.generateContent(content { image(bitmap); text(SCAN_PROMPT) })
         check(r.inferenceSource == InferenceSource.ON_DEVICE) { "Scan did not run on this device" }
         val raw = JSONObject(r.text ?: "{}")
         val room = raw.optString("room").takeIf { it in ROOMS } ?: "other"
-        val listed = LinkedHashMap<String, Int>()
-        val arr = raw.optJSONArray("items")
-        for (i in 0 until (arr?.length() ?: 0)) {
-            val o = arr!!.getJSONObject(i)
-            val k = o.optString("kind"); val c = o.optInt("count", 1).coerceIn(1, 20)
-            if (k in KINDS) listed[k] = maxOf(listed[k] ?: 0, c)
-        }
-        if (listed.isEmpty()) return ScanResult(room, emptyList(), System.currentTimeMillis() - t0)
-        val c = checklistModel(listed.keys.toList()).generateContent(content { image(bitmap); text(CHECK_PROMPT) })
-        check(c.inferenceSource == InferenceSource.ON_DEVICE) { "Check did not run on this device" }
-        val seen = JSONObject(c.text ?: "{}")
-        val found = listed.filter { (k, _) -> seen.optBoolean(k, false) }.map { (k, n) -> Found(k, n) }
+        val arr = raw.optJSONArray("kinds")
+        val kinds = (0 until (arr?.length() ?: 0)).map { arr!!.optString(it) }.filter { it in KINDS }.distinct()
+        if (kinds.isEmpty()) return ScanResult(room, emptyList(), System.currentTimeMillis() - t0)
+        val c = checklistModel(kinds).generateContent(content { image(bitmap); text(COUNT_PROMPT) })
+        check(c.inferenceSource == InferenceSource.ON_DEVICE) { "Count did not run on this device" }
+        val counts = JSONObject(c.text ?: "{}")
+        val found = kinds.mapNotNull { k -> counts.optInt(k, 0).takeIf { it > 0 }?.let { Found(k, it.coerceAtMost(20)) } }
         return ScanResult(room, found, System.currentTimeMillis() - t0)
     }
 

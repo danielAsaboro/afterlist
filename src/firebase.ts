@@ -45,21 +45,21 @@ const scanSchema = {
   type: 'object',
   properties: {
     room: { type: 'string', enum: [...ROOMS] },
-    items: { type: 'array', maxItems: 20, items: { type: 'object', properties: { kind: { type: 'string', enum: [...KINDS] }, count: { type: 'integer', minimum: 1, maximum: 20 } }, required: ['kind', 'count'] } },
+    kinds: { type: 'array', maxItems: 25, items: { type: 'string', enum: [...KINDS] } },
   },
-  required: ['room', 'items'],
+  required: ['room', 'kinds'],
 };
-const CHECK_PROMPT = 'For each kind of thing, answer true only if it is clearly visible in this photo, otherwise false.';
-const SCAN_PROMPT = `This is a photo of a room in someone's home. For each kind of belonging you can clearly see, give its kind from the list and how many. Only things a home insurance contents claim would include; not walls, windows, floors or built-in fixtures such as sinks, toilets, bathtubs or fitted cabinets. Do not guess at things you cannot see. Also say which room it is.`;
+const COUNT_PROMPT = 'For each kind of thing, how many can you clearly see in this photo? Use 0 if it is not clearly visible.';
+const SCAN_PROMPT = `This is a photo of a room in someone's home. List each kind of belonging you can clearly see, from the list. Only things a home insurance contents claim would include; not walls, windows, floors or built-in fixtures such as sinks, toilets, bathtubs or fitted cabinets. Do not guess at things you cannot see. Also say which room it is.`;
 const scanModel = getGenerativeModel(ai, { mode: InferenceMode.ONLY_ON_DEVICE, onDeviceParams: { createOptions: imageOptions, promptOptions: { responseConstraint: scanSchema } } });
 
-/** The checklist schema depends on what the first pass listed, so the model is built per photo (cheap). */
-const checklistModel = (kinds: string[]) =>
+/** The count schema depends on what the first pass listed, so the model is built per photo (cheap). */
+const countModel = (kinds: string[]) =>
   getGenerativeModel(ai, {
     mode: InferenceMode.ONLY_ON_DEVICE,
     onDeviceParams: {
       createOptions: imageOptions,
-      promptOptions: { responseConstraint: { type: 'object', properties: Object.fromEntries(kinds.map((k) => [k, { type: 'boolean' }])), required: kinds } },
+      promptOptions: { responseConstraint: { type: 'object', properties: Object.fromEntries(kinds.map((k) => [k, { type: 'integer', minimum: 0, maximum: 20 }])), required: kinds } },
     },
   });
 
@@ -79,26 +79,24 @@ function sourceOf(r: { inferenceSource?: string }): Source {
 }
 
 /**
- * Two passes. The first lists kinds from the closed vocabulary; on its own it tends to list vocabulary
- * it was given (spike: 6.4 invented per kitchen photo). The second asks for true/false on every listed kind
- * in one call, which removes most of those (2–4 s instead of one call per kind).
+ * Two passes. The first lists kinds from the closed vocabulary (a plain list is fast: 1.5–4 s).
+ * On its own it lists vocabulary it was given (spike: 6.4 invented per kitchen photo), so the second
+ * asks how many of each listed kind are clearly visible; 0 drops the kind and the rest get real counts.
  * Every call is on-device; an on-device failure is reported, never retried in the cloud.
  */
 export async function scanPhoto(base64: string): Promise<ScanResult> {
   const t0 = performance.now();
   const r = await scanModel.generateContent([SCAN_PROMPT, imagePart(base64)]);
   if (sourceOf(r.response) !== 'on_device') throw new Error('Scan did not run on this device');
-  const raw = JSON.parse(r.response.text()) as { room: string; items: { kind: string; count: number }[] };
-  const listed = new Map<string, number>();
-  for (const it of raw.items ?? []) if (isKind(it.kind) && it.count > 0) listed.set(it.kind, Math.max(listed.get(it.kind) ?? 0, Math.min(it.count, 20)));
+  const raw = JSON.parse(r.response.text()) as { room: string; kinds: string[] };
+  const kinds = [...new Set((raw.kinds ?? []).filter(isKind))];
   const room = isRoom(raw.room) ? raw.room : 'other';
-  if (!listed.size) return { room, found: [], ms: Math.round(performance.now() - t0), source: 'on_device', calls: 1 };
+  if (!kinds.length) return { room, found: [], ms: Math.round(performance.now() - t0), source: 'on_device', calls: 1 };
 
-  const kinds = [...listed.keys()];
-  const c = await checklistModel(kinds).generateContent([CHECK_PROMPT, imagePart(base64)]);
-  if (sourceOf(c.response) !== 'on_device') throw new Error('Check did not run on this device');
-  const seen = JSON.parse(c.response.text()) as Record<string, boolean>;
-  const found = kinds.filter((k) => seen[k] === true).map((kind) => ({ kind, count: listed.get(kind)!, confirmed: true }));
+  const c = await countModel(kinds).generateContent([COUNT_PROMPT, imagePart(base64)]);
+  if (sourceOf(c.response) !== 'on_device') throw new Error('Count did not run on this device');
+  const counts = JSON.parse(c.response.text()) as Record<string, number>;
+  const found = kinds.filter((k) => (counts[k] ?? 0) > 0).map((kind) => ({ kind, count: Math.min(20, Math.round(counts[kind])), confirmed: true }));
   return { room, found, ms: Math.round(performance.now() - t0), source: 'on_device', calls: 2 };
 }
 
