@@ -1,0 +1,68 @@
+import { describe, expect, it } from 'vitest';
+import { mergeItems, policy, toCsv, type Item, type Photo } from './inventory';
+
+const photo = (id: string, room: Photo['room'], found: Photo['found'], device = 'This laptop'): Photo => ({ id, name: `${id}.jpg`, url: '', room, device, status: 'done', found });
+
+describe('mergeItems', () => {
+  it('counts the same couch in many photos once, with the largest single-photo count', () => {
+    const items = mergeItems([
+      photo('a', 'living room', [{ kind: 'sofa', count: 1, confirmed: true }, { kind: 'armchair', count: 2, confirmed: true }]),
+      photo('b', 'living room', [{ kind: 'sofa', count: 1, confirmed: true }, { kind: 'armchair', count: 1, confirmed: true }], 'Phone'),
+    ], []);
+    const sofa = items.find((i) => i.kind === 'sofa')!;
+    expect(sofa.count).toBe(1);
+    expect(sofa.photoIds).toEqual(['a', 'b']);
+    expect(sofa.devices).toEqual(['This laptop', 'Phone']);
+    expect(items.find((i) => i.kind === 'armchair')!.count).toBe(2);
+  });
+
+  it('keeps the same kind in different rooms apart', () => {
+    const items = mergeItems([photo('a', 'living room', [{ kind: 'television', count: 1, confirmed: true }]), photo('b', 'bedroom', [{ kind: 'television', count: 1, confirmed: true }])], []);
+    expect(items).toHaveLength(2);
+  });
+
+  it('confirms an unchecked kind only when two photos agree', () => {
+    const one = mergeItems([photo('a', 'kitchen', [{ kind: 'toaster', count: 1, confirmed: false }])], []);
+    expect(one[0].confirmed).toBe(false);
+    const two = mergeItems([photo('a', 'kitchen', [{ kind: 'toaster', count: 1, confirmed: false }]), photo('b', 'kitchen', [{ kind: 'toaster', count: 1, confirmed: false }])], []);
+    expect(two[0].confirmed).toBe(true);
+  });
+
+  it('keeps decisions, prices and spoken items across a re-merge, and skips unfinished photos', () => {
+    const first = mergeItems([photo('a', 'bedroom', [{ kind: 'bed', count: 1, confirmed: true }])], []);
+    first[0].decision = 'keep';
+    first[0].manualUsd = 900;
+    const spoken: Item = { key: 'living room|piano|yamaha upright', room: 'living room', kind: 'piano', label: 'Yamaha upright', count: 1, photoIds: [], devices: ['This laptop'], confirmed: true, decision: 'keep', origin: 'spoken' };
+    const waiting = { ...photo('w', 'bedroom', [{ kind: 'desk', count: 1, confirmed: true }]), status: 'scanning' as const };
+    const again = mergeItems([photo('a', 'bedroom', [{ kind: 'bed', count: 1, confirmed: true }]), waiting], [...first, spoken]);
+    expect(again.find((i) => i.kind === 'bed')).toMatchObject({ decision: 'keep', manualUsd: 900 });
+    expect(again.find((i) => i.kind === 'piano')?.label).toBe('Yamaha upright');
+    expect(again.find((i) => i.kind === 'desk')).toBeUndefined();
+  });
+});
+
+describe('policy', () => {
+  const kept = (usd: number, count = 1): Item => ({ key: String(usd), room: 'other', kind: 'x', count, photoIds: [], devices: [], confirmed: true, decision: 'keep', manualUsd: usd, origin: 'photo' });
+  it('subtracts the California 60% advance and caps at the limit', () => {
+    expect(policy([kept(100_000)], 200_000, true)).toMatchObject({ advance: 120_000, unlocks: 0 });
+    expect(policy([kept(150_000), kept(100_000)], 200_000, true)).toMatchObject({ listed: 250_000, unlocks: 80_000 });
+    expect(policy([kept(50_000)], 1_000_000, true).advance).toBe(350_000);
+  });
+  it('outside California the list supports everything up to the limit', () => {
+    expect(policy([kept(2_000, 3)], 100_000, false)).toMatchObject({ listed: 6_000, advance: 0, unlocks: 6_000 });
+  });
+  it('ignores items not kept', () => {
+    expect(policy([{ ...kept(5_000), decision: 'reject' }], 10_000, false).listed).toBe(0);
+  });
+});
+
+describe('toCsv', () => {
+  it('writes kept items only, quoting commas', () => {
+    const items = mergeItems([photo('a', 'living room', [{ kind: 'sofa', count: 1, confirmed: true }, { kind: 'rug', count: 1, confirmed: true }])], []);
+    items[0].decision = 'keep';
+    items[0].label = 'Rug, wool';
+    const csv = toCsv(items, [photo('a', 'living room', [])]);
+    expect(csv.split('\n')).toHaveLength(3);
+    expect(csv).toContain('"Rug, wool"');
+  });
+});

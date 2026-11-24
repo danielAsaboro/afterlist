@@ -1,336 +1,403 @@
 import '@fontsource/atkinson-hyperlegible-next/400.css';
 import '@fontsource/atkinson-hyperlegible-next/700.css';
 import './style.css';
-import { routePage, type Outcome, type PageAnalyzer } from './analyzer';
-import { cloudConfigured, createFirebaseAnalyzer, createOptions, initializeDeviceModel } from './firebase';
-import { createFixtureAnalyzer } from './fixture';
-import { isSupported, openFile, type SourcePage } from './pages';
-import { renderPage } from './render';
+import { availability, cloudConfigured, initializeDeviceModel, parseLine, priceItem, scanPhoto, type Availability } from './firebase';
+import { itemKey, lineTotal, mergeItems, policy, toCsv, unitPrice, type Item, type Photo } from './inventory';
+import { cropToJpeg, imageFileToJpeg, videoFrames } from './media';
+import { ROOMS, isKind, type Room } from './vocab';
+import { load, save } from './store';
 
-const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-const params = new URLSearchParams(location.search);
-const useFixture = import.meta.env.DEV && params.has('fixture');
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const el = <K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, unknown> = {}, ...kids: (Node | string | null | false)[]): HTMLElementTagNameMap[K] => {
+  const e = Object.assign(document.createElement(tag), props) as HTMLElementTagNameMap[K];
+  for (const k of kids) if (k) e.append(k);
+  return e;
+};
+const usd = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+const bytes = (n: number) => (n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(1)} KB`);
+const announce = (s: string) => { $('announcer').textContent = s; };
 
-const analyzer: PageAnalyzer = useFixture
-  ? createFixtureAnalyzer()
-  : createFirebaseAnalyzer({ failDevice: import.meta.env.DEV && params.has('failDevice') });
+const DEVICE = (navigator as unknown as { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile ? 'This phone' : 'This laptop';
 
-$('fixture-notice').hidden = !analyzer.fixture;
-$('cloud-notice').hidden = analyzer.fixture === true || cloudConfigured;
+// ---------- state ----------
+let photos: Photo[] = [];
+let items: Item[] = [];
+const base64ById = new Map<string, string>();
+const sent: { what: string; bytes: number }[] = [];
+let seq = 0;
 
-// ---------- announcements ----------
-const announcer = $('announcer');
-let announceTimer = 0;
-function announce(text: string) {
-  // Clear then set so repeated identical messages are still spoken.
-  announcer.textContent = '';
-  clearTimeout(announceTimer);
-  announceTimer = window.setTimeout(() => (announcer.textContent = text), 50);
-}
-
-const secs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
-const spokenSecs = (ms: number) => `${(ms / 1000).toFixed(1)} seconds`;
-const kb = (bytes: number) => `${Math.max(1, Math.round(bytes / 1024))} KB`;
-
-/** Visible provenance tag and the spoken sentence for one page. */
-function describe(o: Outcome): { tag: string; spoken: string; kind: 'device' | 'cloud' | 'failed' } {
-  const fx = analyzer.fixture ? ' (fixture)' : '';
-  switch (o.route) {
-    case 'device':
-      return { kind: 'device', tag: `On this device · ${secs(o.ms)}${fx}`, spoken: `processed on this device, ${spokenSecs(o.ms)}${fx}.` };
-    case 'device-kept':
-      return { kind: 'device', tag: `On this device · ${secs(o.ms)} · ${o.reason}${fx}`, spoken: `processed on this device, ${spokenSecs(o.ms)}. Flagged complex: ${o.reason}${fx}.` };
-    case 'cloud-flagged':
-    case 'cloud-after-error':
-    case 'cloud-unavailable':
-      return { kind: 'cloud', tag: `Cloud · ${o.reason} · ${secs(o.ms)}${fx}`, spoken: `sent to cloud: ${o.reason}. ${spokenSecs(o.ms)}${fx}.` };
-    case 'failed':
-      return { kind: 'failed', tag: `Not read · ${o.reason}`, spoken: `could not be read: ${o.reason}.` };
-  }
-}
-
-// ---------- on-device model state ----------
-type Availability = 'unavailable' | 'downloadable' | 'downloading' | 'available';
-interface LanguageModelStatic {
-  availability(o: unknown): Promise<Availability>;
-}
-const LM = (globalThis as unknown as { LanguageModel?: LanguageModelStatic }).LanguageModel;
-const modelState = $('model-state');
-const modelBtn = $<HTMLButtonElement>('model-download');
-const modelProgress = $<HTMLProgressElement>('model-progress');
+// ---------- on-device model ----------
 let deviceReady = false;
-
-function setModel(state: Availability | 'checking' | 'error', detail?: string) {
+function setModel(state: Availability | 'error', detail = '') {
   deviceReady = state === 'available';
-  modelBtn.hidden = state !== 'downloadable';
-  modelProgress.hidden = state !== 'downloading';
-  modelState.textContent = {
-    checking: 'Checking on-device model…',
-    unavailable: 'On-device model not available in this browser',
+  $('model-download').hidden = state !== 'downloadable';
+  $('model-progress').hidden = state !== 'downloading';
+  $('model-state').textContent = {
+    unavailable: 'No on-device model in this browser: photos can’t be read',
     downloadable: 'On-device model not downloaded',
     downloading: 'Downloading on-device model…',
     available: 'On-device model ready',
-    error: `On-device model error: ${detail ?? ''}`,
+    error: `On-device model error: ${detail}`,
   }[state];
   $('model').dataset.state = state;
 }
-
 async function checkModel() {
-  if (analyzer.fixture) {
-    modelState.textContent = 'Fixture mode';
-    return;
-  }
-  if (!LM) return setModel('unavailable');
-  try {
-    setModel(await LM.availability(createOptions));
-  } catch (e) {
-    setModel('error', (e as Error).message);
-  }
+  try { setModel(await availability()); } catch (e) { setModel('error', (e as Error).message); }
 }
-
-modelBtn.addEventListener('click', async () => {
+$('model-download').addEventListener('click', async () => {
   setModel('downloading');
-  announce('Downloading on-device model.');
-  let lastSpoken = 0;
   try {
     await initializeDeviceModel((f) => {
-      modelProgress.value = f;
-      modelState.textContent = `Downloading on-device model… ${Math.round(f * 100)}%`;
-      const pct = Math.floor(f * 4) * 25;
-      if (pct > lastSpoken && pct < 100) {
-        lastSpoken = pct;
-        announce(`Model download ${pct} percent.`);
-      }
+      ($('model-progress') as HTMLProgressElement).value = f;
+      $('model-state').textContent = `Downloading on-device model… ${Math.round(f * 100)}%`;
     });
     await checkModel();
-    if (deviceReady) announce('On-device model ready.');
-  } catch (e) {
-    setModel('error', (e as Error).message);
-    announce(modelState.textContent ?? '');
-  }
+    pump();
+  } catch (e) { setModel('error', (e as Error).message); }
 });
 
-// ---------- document ----------
-interface PageState {
-  source: SourcePage;
-  outcome?: Outcome;
-  status: 'waiting' | 'reading' | 'done';
-}
-let pages: PageState[] = [];
-let docName = '';
-let reading = false;
-let runId = 0;
-
+// ---------- adding photos ----------
 const fileInput = $<HTMLInputElement>('file');
-const readBtn = $<HTMLButtonElement>('read');
-const lock = $<HTMLInputElement>('lock');
-const reader = $('reader');
-const pageList = $('page-list');
-
-function pageNavItem(p: PageState): HTMLLIElement {
-  const li = document.createElement('li');
-  const a = document.createElement('a');
-  a.href = `#page-${p.source.number}`;
-  const label = document.createElement('span');
-  label.textContent = `Page ${p.source.number}`;
-  const status = document.createElement('span');
-  status.className = 'page-status';
-  if (p.status === 'reading') status.textContent = 'Reading…';
-  else if (p.outcome) {
-    const d = describe(p.outcome);
-    status.textContent = d.kind === 'device' ? 'On device' : d.kind === 'cloud' ? 'Cloud' : 'Not read';
-    li.dataset.kind = d.kind;
-  } else status.textContent = 'Not read yet';
-  const sep = document.createElement('span');
-  sep.className = 'visually-hidden';
-  sep.textContent = ', ';
-  a.append(label, sep, status);
-  a.addEventListener('click', (ev) => {
-    const target = document.getElementById(`page-${p.source.number}`);
-    if (!target) return;
-    ev.preventDefault();
-    target.focus({ preventScroll: true });
-    target.scrollIntoView({ block: 'start' });
-    history.replaceState(null, '', a.href);
-  });
-  li.append(a);
-  return li;
-}
-
-function renderNav() {
-  pageList.replaceChildren(...pages.map(pageNavItem));
-}
-
-function pageSection(p: PageState): HTMLElement {
-  const n = p.source.number;
-  const sec = document.createElement('section');
-  sec.className = 'page';
-  sec.id = `page-${n}`;
-  sec.tabIndex = -1;
-  const head = document.createElement('p');
-  head.className = 'provenance';
-  const num = document.createElement('span');
-  num.className = 'page-num';
-  num.textContent = `Page ${n}`;
-  const tag = document.createElement('span');
-  tag.className = 'tag';
-  head.append(num, ' ', tag);
-
-  const body = document.createElement('div');
-  body.className = 'page-body';
-  const preview = document.createElement('img');
-  preview.className = 'preview';
-  preview.alt = '';
-  preview.setAttribute('aria-hidden', 'true');
-  p.source.previewUrl().then((u) => (preview.src = u));
-
-  if (p.outcome) {
-    const d = describe(p.outcome);
-    tag.textContent = d.tag;
-    sec.setAttribute('aria-label', `Page ${n}, ${d.spoken.replace(/\.$/, '')}`);
-    sec.dataset.kind = d.kind;
-    if (p.outcome.page) body.append(renderPage(p.outcome.page));
-  } else {
-    tag.textContent = p.status === 'reading' ? 'Reading…' : 'Not read yet';
-    sec.setAttribute('aria-label', `Page ${n}, ${tag.textContent}`);
-    sec.dataset.kind = 'waiting';
-  }
-  sec.append(head, body, preview);
-  return sec;
-}
-
-function updatePage(p: PageState) {
-  const old = document.getElementById(`page-${p.source.number}`);
-  const fresh = pageSection(p);
-  const hadFocus = old && old.contains(document.activeElement);
-  if (old) old.replaceWith(fresh);
-  else reader.append(fresh);
-  if (hadFocus) fresh.focus();
-  renderNav();
-  renderLedger();
-}
-
-function renderLedger() {
-  const done = pages.filter((p) => p.outcome);
-  const device = done.filter((p) => p.outcome!.source === 'on_device').length;
-  const cloud = done.filter((p) => p.outcome!.source === 'in_cloud').length;
-  const sent = done.filter((p) => p.outcome!.sentBytes > 0);
-  const total = sent.reduce((s, p) => s + p.outcome!.sentBytes, 0);
-  const pl = (n: number) => `${n} page${n === 1 ? '' : 's'}`;
-  $('ledger-device').textContent = pl(device);
-  $('ledger-cloud').textContent = cloud || total ? `${pl(cloud)} · ${kb(total)}` : pl(0);
-  const list = $('ledger-sent');
-  if (!sent.length) {
-    const li = document.createElement('li');
-    li.textContent = 'Nothing';
-    list.replaceChildren(li);
-  } else {
-    list.replaceChildren(
-      ...sent.map((p) => {
-        const li = document.createElement('li');
-        li.textContent = `Page ${p.source.number} image, ${kb(p.outcome!.sentBytes)}: ${p.outcome!.reason}`;
-        return li;
-      }),
-    );
-  }
-}
-
-async function load(file: File) {
-  if (!isSupported(file)) {
-    announce('That file is not a PDF or an image.');
-    return;
-  }
-  runId++;
-  reading = false;
-  setReadBtn();
-  announce(`Opening ${file.name}.`);
-  try {
-    const src = await openFile(file);
-    pages = src.map((source) => ({ source, status: 'waiting' }));
-  } catch (e) {
-    announce(`Could not open ${file.name}: ${(e as Error).message}`);
-    return;
-  }
-  docName = file.name;
-  $('doc-name').textContent = docName;
-  reader.replaceChildren();
-  pages.forEach((p) => reader.append(pageSection(p)));
-  renderNav();
-  renderLedger();
-  $('open').hidden = true;
-  $('doc').hidden = false;
-  readBtn.focus();
-  announce(`${file.name} opened, ${pages.length} page${pages.length === 1 ? '' : 's'}. Press Read document to start.`);
-}
-
-function setReadBtn() {
-  readBtn.textContent = reading ? 'Reading…' : pages.some((p) => !p.outcome) ? 'Read document' : 'Read again';
-  readBtn.setAttribute('aria-disabled', String(reading));
-}
-
-async function readAll() {
-  if (reading) return;
-  reading = true;
-  const id = ++runId;
-  const todo = pages.some((p) => !p.outcome) ? pages.filter((p) => !p.outcome) : pages;
-  setReadBtn();
-  let first = true;
-  for (const p of todo) {
-    if (id !== runId) return;
-    p.status = 'reading';
-    updatePage(p);
-    let outcome: Outcome;
-    try {
-      const image = await p.source.render();
-      outcome = await routePage(analyzer, image, { locked: lock.checked });
-    } catch (e) {
-      outcome = { route: 'failed', ms: 0, reason: (e as Error).message, sentBytes: 0 };
-    }
-    if (id !== runId) return;
-    p.outcome = outcome;
-    p.status = 'done';
-    updatePage(p);
-    announce(`Page ${p.source.number} ${describe(outcome).spoken}`);
-    // Move into the reading view once, only if the user is still on the Read button.
-    if (first && document.activeElement === readBtn) document.getElementById(`page-${p.source.number}`)?.focus();
-    first = false;
-  }
-  reading = false;
-  setReadBtn();
-}
-
-readBtn.addEventListener('click', () => {
-  if (!reading && pages.every((p) => p.outcome)) pages.forEach((p) => (p.outcome = undefined));
-  readAll();
-});
-
-lock.addEventListener('change', () => {
-  announce(lock.checked ? 'Locked. Pages in this document stay on this device.' : 'Unlocked. Hard pages may be sent to cloud.');
-});
-
-fileInput.addEventListener('change', () => {
-  const f = fileInput.files?.[0];
-  if (f) load(f);
-  fileInput.value = '';
-});
-
-$('open-another').addEventListener('click', () => {
-  runId++;
-  reading = false;
-  pages = [];
-  lock.checked = false;
-  $('doc').hidden = true;
-  $('open').hidden = false;
-  fileInput.focus();
-});
-
+fileInput.addEventListener('change', () => { void addFiles([...(fileInput.files ?? [])]); fileInput.value = ''; });
 const drop = $('drop');
-for (const t of ['dragenter', 'dragover']) drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add('over'); });
-for (const t of ['dragleave', 'drop']) drop.addEventListener(t, () => drop.classList.remove('over'));
-drop.addEventListener('drop', (e) => {
+for (const t of [drop, document.body]) {
+  t.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+  t.addEventListener('dragleave', () => drop.classList.remove('over'));
+  t.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); void addFiles([...((e as DragEvent).dataTransfer?.files ?? [])]); });
+}
+
+async function addFiles(files: File[]) {
+  const usable = files.filter((f) => /^image\/(jpeg|png|webp)$/.test(f.type) || f.type.startsWith('video/'));
+  if (!usable.length) return;
+  $('open').hidden = true;
+  $('work').hidden = false;
+  for (const f of usable) {
+    try {
+      if (f.type.startsWith('video/')) {
+        for (const fr of await videoFrames(f)) {
+          const id = `p${++seq}`;
+          base64ById.set(id, fr.base64);
+          photos.push({ id, name: `${f.name} @ ${fr.at.toFixed(0)}s`, url: fr.dataUrl, room: 'other', device: DEVICE, status: 'waiting', found: [] });
+        }
+      } else {
+        const id = `p${++seq}`;
+        base64ById.set(id, await imageFileToJpeg(f));
+        photos.push({ id, name: f.name, url: URL.createObjectURL(f), room: 'other', device: DEVICE, status: 'waiting', found: [] });
+      }
+    } catch (e) {
+      photos.push({ id: `p${++seq}`, name: f.name, url: '', room: 'other', device: DEVICE, status: 'failed', error: (e as Error).message, found: [] });
+    }
+  }
+  render();
+  pump();
+}
+
+// ---------- scan queue: one photo at a time, on this device only ----------
+let scanning = false;
+const roomSetByUser = new Set<string>();
+async function pump() {
+  if (scanning || !deviceReady) return render();
+  scanning = true;
+  try {
+    for (let p = photos.find((x) => x.status === 'waiting'); p; p = photos.find((x) => x.status === 'waiting')) {
+      p.status = 'scanning';
+      render();
+      try {
+        const r = await scanPhoto(base64ById.get(p.id)!);
+        Object.assign(p, { status: 'done', ms: r.ms, source: r.source, found: r.found });
+        if (!roomSetByUser.has(p.id)) p.room = r.room;
+      } catch (e) {
+        Object.assign(p, { status: 'failed', error: (e as Error).message });
+      }
+      items = mergeItems(photos, items);
+      render();
+    }
+  } finally {
+    scanning = false;
+  }
+  const done = photos.filter((p) => p.status === 'done').length;
+  announce(`${done} photos read on this device. ${items.length} things found.`);
+}
+
+// ---------- spoken or typed ----------
+const sayInput = $<HTMLInputElement>('say-input');
+$('say').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const f = (e as DragEvent).dataTransfer?.files[0];
-  if (f) load(f);
+  const line = sayInput.value.trim();
+  if (!line) return;
+  sayInput.disabled = true;
+  try {
+    const r = await parseLine(line, false);
+    const kind = isKind(r.kind) ? r.kind : 'other';
+    const key = itemKey(r.room, kind, r.name);
+    items = mergeItems(photos, [...items.filter((i) => i.key !== key), { key, room: r.room, kind, label: r.name, count: r.count, photoIds: [], devices: [DEVICE], confirmed: true, decision: 'keep', origin: 'spoken' }]);
+    if (r.bytesSent) sent.push({ what: `Your words: “${line}”`, bytes: r.bytesSent });
+    sayInput.value = '';
+    announce(`Added ${r.name} to ${r.room}.`);
+  } catch (err) {
+    announce(`Couldn’t add that: ${(err as Error).message}`);
+  } finally {
+    sayInput.disabled = false;
+    sayInput.focus();
+    render();
+  }
 });
 
-checkModel();
+// Chrome's on-device speech recognition (processLocally). Hidden when the browser can't do it locally.
+type SR = { lang: string; interimResults: boolean; processLocally?: boolean; start(): void; stop(): void; onresult: ((e: { results: { 0: { transcript: string } }[] }) => void) | null; onend: (() => void) | null; onerror: ((e: { error: string }) => void) | null };
+const SRCtor = (globalThis as unknown as { SpeechRecognition?: { new (): SR; available?: (o: unknown) => Promise<string>; install?: (o: unknown) => Promise<boolean> } }).SpeechRecognition;
+const SR_OPTS = { langs: ['en-US'], processLocally: true };
+let speechReady = false;
+(async () => {
+  if (!SRCtor?.available) return;
+  try {
+    const a = await SRCtor.available(SR_OPTS);
+    speechReady = a === 'available';
+    // Downloadable: the speech model installs on the first press (needs a user gesture).
+    if (speechReady || (a === 'downloadable' && SRCtor.install)) $('mic').hidden = false;
+  } catch { /* stays hidden */ }
+})();
+$('mic').addEventListener('click', async () => {
+  if (!SRCtor) return;
+  const mic = $('mic');
+  if (!speechReady) {
+    mic.setAttribute('aria-disabled', 'true');
+    announce('Installing on-device speech…');
+    try { speechReady = Boolean(await SRCtor.install?.(SR_OPTS)); } catch { speechReady = false; }
+    mic.removeAttribute('aria-disabled');
+    if (!speechReady) return announce('On-device speech is not available.');
+  }
+  const rec = new SRCtor();
+  rec.lang = 'en-US';
+  rec.interimResults = false;
+  rec.processLocally = true;
+  mic.setAttribute('aria-pressed', 'true');
+  rec.onresult = (e) => { sayInput.value = e.results[0][0].transcript; };
+  rec.onerror = (e) => announce(`Speech: ${e.error}`);
+  rec.onend = () => { mic.setAttribute('aria-pressed', 'false'); if (sayInput.value) $<HTMLFormElement>('say').requestSubmit(); };
+  rec.start();
+});
+
+// ---------- pricing: one crop, owner approved, cloud with search ----------
+const dlg = $<HTMLDialogElement>('price');
+const cropImg = $<HTMLImageElement>('crop-img');
+const cropBox = $('crop-box');
+const preview = $<HTMLCanvasElement>('crop-preview');
+let pricing: Item | null = null;
+let crop = { x: 0, y: 0, w: 0, h: 0 };
+
+function drawPreview() {
+  const ctx = preview.getContext('2d')!;
+  ctx.clearRect(0, 0, preview.width, preview.height);
+  if (!crop.w || !crop.h) return;
+  const s = Math.min(preview.width / crop.w, preview.height / crop.h);
+  const w = crop.w * s, h = crop.h * s;
+  ctx.drawImage(cropImg, crop.x, crop.y, crop.w, crop.h, (preview.width - w) / 2, (preview.height - h) / 2, w, h);
+}
+function showBox() {
+  const r = cropImg.getBoundingClientRect(), k = r.width / cropImg.naturalWidth;
+  Object.assign(cropBox.style, { left: `${crop.x * k}px`, top: `${crop.y * k}px`, width: `${crop.w * k}px`, height: `${crop.h * k}px` });
+  cropBox.hidden = !crop.w;
+  drawPreview();
+}
+let dragFrom: { x: number; y: number } | null = null;
+const toNatural = (e: PointerEvent) => {
+  const r = cropImg.getBoundingClientRect(), k = cropImg.naturalWidth / r.width;
+  return { x: Math.max(0, Math.min(cropImg.naturalWidth, (e.clientX - r.left) * k)), y: Math.max(0, Math.min(cropImg.naturalHeight, (e.clientY - r.top) * k)) };
+};
+$('crop-stage').addEventListener('pointerdown', (e) => { dragFrom = toNatural(e); (e.target as HTMLElement).setPointerCapture?.(e.pointerId); e.preventDefault(); });
+$('crop-stage').addEventListener('pointermove', (e) => {
+  if (!dragFrom) return;
+  const p = toNatural(e);
+  crop = { x: Math.min(dragFrom.x, p.x), y: Math.min(dragFrom.y, p.y), w: Math.abs(p.x - dragFrom.x), h: Math.abs(p.y - dragFrom.y) };
+  showBox();
+});
+$('crop-stage').addEventListener('pointerup', () => { dragFrom = null; });
+
+function openPrice(it: Item) {
+  const photo = photos.find((p) => p.id === it.photoIds[0]);
+  if (!photo) return;
+  pricing = it;
+  $('price-title').textContent = `Price: ${it.label ?? it.kind}`;
+  $('price-result').textContent = '';
+  $('price-search').replaceChildren();
+  cropImg.onload = () => {
+    // Default crop: the middle half of the photo, so nothing is sent until the owner sees it.
+    crop = { x: cropImg.naturalWidth * 0.25, y: cropImg.naturalHeight * 0.25, w: cropImg.naturalWidth * 0.5, h: cropImg.naturalHeight * 0.5 };
+    showBox();
+  };
+  cropImg.src = photo.url;
+  dlg.showModal();
+}
+$('crop-send').addEventListener('click', async () => {
+  if (!pricing || crop.w < 16 || crop.h < 16) return;
+  const btn = $('crop-send');
+  btn.setAttribute('aria-disabled', 'true');
+  $('price-result').textContent = 'Searching…';
+  try {
+    const b64 = await cropToJpeg(cropImg.src, crop);
+    const it = pricing;
+    const r = await priceItem(b64, it.kind, it.label);
+    sent.push({ what: `Crop of ${it.label ?? it.kind}`, bytes: r.bytesSent });
+    it.price = { make: r.make, model: r.model, usd: r.usd, sources: r.sources, source: r.source, bytesSent: r.bytesSent };
+    if (it.decision === 'pending') it.decision = 'keep';
+    $('price-result').textContent = `${[r.make, r.model].filter(Boolean).join(' ') || it.kind}: ${usd(r.usd)}`;
+    if (r.searchHtml) {
+      // Google Search suggestions must be shown with grounded results; isolate their markup.
+      const host = el('div');
+      host.attachShadow({ mode: 'open' }).innerHTML = r.searchHtml;
+      $('price-search').replaceChildren(host);
+    }
+    render();
+  } catch (e) {
+    $('price-result').textContent = `Not priced: ${(e as Error).message}`;
+  } finally {
+    btn.removeAttribute('aria-disabled');
+  }
+});
+
+// ---------- claim ----------
+const limitInput = $<HTMLInputElement>('limit');
+const caInput = $<HTMLInputElement>('ca');
+limitInput.addEventListener('input', () => render());
+caInput.addEventListener('change', () => render());
+$('export').addEventListener('click', () => {
+  const blob = new Blob([toCsv(items, photos)], { type: 'text/csv' });
+  const a = el('a', { href: URL.createObjectURL(blob), download: 'contents-list.csv' });
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+
+$('wipe').addEventListener('click', async () => {
+  if (!confirm('Delete every photo, item and price from this device?')) return;
+  await save('v1', null);
+  location.reload();
+});
+
+// ---------- render ----------
+function tag(source?: string, ms?: number) {
+  if (!source) return null;
+  const onDevice = source === 'on_device';
+  return el('span', { className: `tag ${onDevice ? 'device' : 'cloud'}` }, `${onDevice ? 'On this device' : 'Cloud'}${ms ? ` · ${(ms / 1000).toFixed(1)} s` : ''}`);
+}
+
+function photoCard(p: Photo) {
+  const sel = el('select');
+  sel.setAttribute('aria-label', `Room for ${p.name}`);
+  for (const r of ROOMS) sel.append(el('option', { value: r, selected: r === p.room }, r));
+  sel.addEventListener('change', () => { p.room = sel.value as Room; roomSetByUser.add(p.id); items = mergeItems(photos, items); render(); });
+  const status = p.status === 'done' ? tag(p.source, p.ms) : el('span', { className: `tag ${p.status === 'failed' ? 'failed' : ''}` }, p.status === 'failed' ? `Not read: ${p.error ?? ''}` : p.status === 'scanning' ? 'Reading…' : deviceReady ? 'Waiting' : 'Needs on-device model');
+  return el('figure', { className: `card ${p.status}` },
+    p.url ? el('img', { src: p.url, alt: '', loading: 'lazy' }) : el('div', { className: 'noimg' }),
+    el('figcaption', {},
+      el('div', { className: 'card-row' }, status, sel),
+      p.found.length ? el('ul', { className: 'chips' }, ...p.found.map((f) => el('li', {}, f.count > 1 ? `${f.kind} ×${f.count}` : f.kind))) : null,
+    ),
+  );
+}
+
+function itemRow(it: Item) {
+  const name = it.label ?? it.kind;
+  const evidence = it.origin === 'spoken' ? 'From memory' : `${it.photoIds.length} photo${it.photoIds.length > 1 ? 's' : ''}${it.devices.length > 1 ? ` · ${it.devices.length} devices` : ''}`;
+  const keep = el('button', { type: 'button', className: it.decision === 'keep' ? 'on' : '' }, 'Keep');
+  keep.setAttribute('aria-pressed', String(it.decision === 'keep'));
+  keep.addEventListener('click', () => { it.decision = it.decision === 'keep' ? 'pending' : 'keep'; render(); });
+  const reject = el('button', { type: 'button', className: it.decision === 'reject' ? 'on' : '' }, 'Not ours');
+  reject.setAttribute('aria-pressed', String(it.decision === 'reject'));
+  reject.addEventListener('click', () => { it.decision = it.decision === 'reject' ? 'pending' : 'reject'; render(); });
+
+  const priceCell = el('div', { className: 'price-cell' });
+  if (it.price) {
+    priceCell.append(tag(it.price.source)!, el('span', {}, ` ${[it.price.make, it.price.model].filter(Boolean).join(' ')} ${usd(it.price.usd)}`));
+    const src = it.price.sources[0];
+    if (src) priceCell.append(el('a', { href: src.uri, target: '_blank', rel: 'noopener noreferrer' }, src.title));
+  }
+  const manual = el('input', { inputMode: 'numeric', value: it.manualUsd?.toString() ?? '', placeholder: '$' });
+  manual.setAttribute('aria-label', `Your price for ${name}`);
+  manual.addEventListener('change', () => { const v = Number(manual.value.replace(/[^0-9.]/g, '')); it.manualUsd = manual.value && v > 0 ? v : undefined; render(); });
+  priceCell.append(manual);
+  if (it.photoIds.length && cloudConfigured) {
+    const b = el('button', { type: 'button' }, it.price ? 'Re-price' : 'Price');
+    b.addEventListener('click', () => openPrice(it));
+    priceCell.append(b);
+  }
+  return el('li', { className: `item ${it.decision}` },
+    el('div', { className: 'item-main' },
+      el('span', { className: 'item-name' }, it.count > 1 ? `${name} ×${it.count}` : name),
+      el('span', { className: 'muted' }, evidence),
+      unitPrice(it) !== undefined ? el('span', { className: 'line-total' }, usd(lineTotal(it))) : null,
+    ),
+    el('div', { className: 'item-actions' }, keep, reject),
+    priceCell,
+  );
+}
+
+let saveTimer = 0;
+function persist() {
+  clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    // Photos are stored as the small JPEGs read on this device; object URLs are rebuilt on load.
+    void save('v1', {
+      seq,
+      photos: photos.map((p) => ({ ...p, url: '', status: p.status === 'scanning' ? 'waiting' : p.status })),
+      jpegs: [...base64ById],
+      items,
+      sent,
+      roomSetByUser: [...roomSetByUser],
+      limit: limitInput.value,
+      ca: caInput.checked,
+    });
+  }, 400);
+}
+
+function render() {
+  persist();
+  $('cloud-notice').hidden = cloudConfigured;
+
+  // Photos by room.
+  const done = photos.filter((p) => p.status === 'done').length;
+  const left = photos.filter((p) => p.status === 'waiting' || p.status === 'scanning').length;
+  $('scan-progress').textContent = photos.length ? (left ? `${done} of ${photos.length} read on this device` : `${done} of ${photos.length} read on this device`) : '';
+  const byRoom = new Map<string, Photo[]>();
+  for (const p of photos) byRoom.set(p.room, [...(byRoom.get(p.room) ?? []), p]);
+  $('rooms').replaceChildren(...[...byRoom].map(([room, ps]) => el('section', { className: 'room' }, el('h3', {}, `${room} · ${ps.length}`), el('div', { className: 'grid' }, ...ps.map(photoCard)))));
+
+  // Items by room.
+  const visible = items;
+  $('list-count').textContent = visible.length ? `${visible.filter((i) => i.decision === 'keep').length} kept of ${visible.length}` : '';
+  const itemsByRoom = new Map<string, Item[]>();
+  for (const it of visible) itemsByRoom.set(it.room, [...(itemsByRoom.get(it.room) ?? []), it]);
+  $('items').replaceChildren(...[...itemsByRoom].map(([room, its]) => el('section', { className: 'item-room' }, el('h3', {}, room), el('ul', {}, ...its.map(itemRow)))));
+
+  // Claim maths.
+  const limit = Number(limitInput.value.replace(/[^0-9.]/g, '')) || 0;
+  const pr = policy(items, limit, caInput.checked);
+  $('t-listed').textContent = usd(pr.listed);
+  $('t-advance-row').hidden = !caInput.checked;
+  $('t-advance').textContent = usd(pr.advance);
+  $('t-unlocks').textContent = usd(pr.unlocks);
+  $('t-unpriced').textContent = pr.unpriced ? `${pr.unpriced} kept item${pr.unpriced > 1 ? 's' : ''} without a price` : '';
+
+  // Ledger.
+  $('l-device').textContent = `${done} photo${done === 1 ? '' : 's'}`;
+  $('l-cloud').textContent = bytes(sent.reduce((s, x) => s + x.bytes, 0));
+  $('l-sent').replaceChildren(...(sent.length ? sent.map((s) => el('li', {}, `${s.what} · ${bytes(s.bytes)}`)) : [el('li', {}, 'No photo has left this device')]));
+}
+
+interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; sent: typeof sent; roomSetByUser: string[]; limit: string; ca: boolean }
+async function restore() {
+  const st = await load<Saved>('v1');
+  if (!st?.photos?.length && !st?.items?.length) return;
+  seq = st.seq;
+  for (const [id, b64] of st.jpegs) base64ById.set(id, b64);
+  photos = st.photos.map((p) => ({ ...p, url: base64ById.has(p.id) ? `data:image/jpeg;base64,${base64ById.get(p.id)}` : '' }));
+  items = st.items;
+  sent.push(...st.sent);
+  st.roomSetByUser.forEach((id) => roomSetByUser.add(id));
+  limitInput.value = st.limit;
+  caInput.checked = st.ca;
+  $('open').hidden = true;
+  $('work').hidden = false;
+}
+
+void Promise.all([restore(), checkModel()]).then(() => { render(); pump(); });

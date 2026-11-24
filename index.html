@@ -4,12 +4,11 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
-    <title>Course Reader</title>
+    <title>Afterlist</title>
   </head>
   <body>
-    <a class="skip" href="#reader">Skip to reading view</a>
     <header class="bar">
-      <span class="brand">Course Reader</span>
+      <span class="brand">Afterlist</span>
       <div class="model" id="model" role="group" aria-label="On-device model">
         <span id="model-state">Checking on-device model…</span>
         <button type="button" id="model-download" hidden>Download on-device model</button>
@@ -18,40 +17,87 @@
     </header>
 
     <main id="main">
-      <p class="notice" id="fixture-notice" hidden>Fixture data. No model runs on this page.</p>
-      <p class="notice" id="cloud-notice" hidden>Cloud not configured: on-device only.</p>
+      <p class="notice" id="cloud-notice" hidden>Cloud not configured: pricing is off, everything else runs on this device.</p>
 
-      <section id="open" class="open" aria-label="Open a document">
+      <section id="open" class="open" aria-label="Add photos">
         <label class="drop" id="drop" for="file">
-          <span class="drop-title">Open a PDF or page photo</span>
+          <span class="drop-title">Add photos and videos of your home</span>
         </label>
-        <input type="file" id="file" accept="application/pdf,image/png,image/jpeg,image/webp" />
+        <input type="file" id="file" multiple accept="image/jpeg,image/png,image/webp,video/*" />
       </section>
 
-      <div id="doc" class="doc" hidden>
-        <div class="doc-bar">
-          <p class="doc-name" id="doc-name"></p>
-          <label class="lock"><input type="checkbox" id="lock" /> Keep on this device</label>
-          <button type="button" id="read" class="primary">Read document</button>
-          <button type="button" id="open-another">Open another</button>
-        </div>
-        <div class="doc-grid">
-          <nav aria-label="Pages" class="pages">
-            <ol id="page-list"></ol>
-          </nav>
-          <div id="reader" class="reader" tabindex="-1"></div>
-          <aside class="ledger" aria-labelledby="ledger-title">
-            <h2 id="ledger-title">Where pages were read</h2>
-            <dl>
-              <div><dt>On this device</dt><dd id="ledger-device">0 pages</dd></div>
-              <div><dt>Sent to cloud</dt><dd id="ledger-cloud">0 pages</dd></div>
+      <div id="work" class="work" hidden>
+        <section class="photos" aria-labelledby="photos-title">
+          <div class="section-bar">
+            <h2 id="photos-title">Photos</h2>
+            <p id="scan-progress" class="muted" role="status"></p>
+            <label class="button" for="file">Add more</label>
+          </div>
+          <div id="rooms"></div>
+        </section>
+
+        <aside class="list" aria-labelledby="list-title">
+          <div class="section-bar">
+            <h2 id="list-title">What you owned</h2>
+            <span id="list-count" class="muted"></span>
+          </div>
+          <form id="say" class="say">
+            <label for="say-input" class="visually-hidden">Describe something from memory</label>
+            <input id="say-input" autocomplete="off" placeholder="Mum's Yamaha upright piano, living room" />
+            <button type="button" id="mic" hidden aria-label="Speak" aria-pressed="false">Speak</button>
+            <button type="submit">Add</button>
+          </form>
+          <div id="items"></div>
+
+          <section class="claim" aria-labelledby="claim-title">
+            <h3 id="claim-title">Claim</h3>
+            <label class="field">Contents limit (USD) <input id="limit" inputmode="numeric" value="150000" /></label>
+            <label class="check"><input type="checkbox" id="ca" /> California total loss</label>
+            <dl class="totals">
+              <div><dt>Listed</dt><dd id="t-listed">$0</dd></div>
+              <div id="t-advance-row" hidden><dt>Paid without a list</dt><dd id="t-advance">$0</dd></div>
+              <div class="big"><dt>Your list unlocks</dt><dd id="t-unlocks">$0</dd></div>
             </dl>
-            <h3 class="ledger-sub">Left this device</h3>
-            <ul id="ledger-sent"><li>Nothing</li></ul>
-          </aside>
-        </div>
+            <p id="t-unpriced" class="muted"></p>
+            <button type="button" id="export" class="primary">Export list</button>
+          </section>
+
+          <section class="ledger" aria-labelledby="ledger-title">
+            <h3 id="ledger-title">Where your data went</h3>
+            <dl>
+              <div><dt>Read on this device</dt><dd id="l-device">0 photos</dd></div>
+              <div><dt>Sent to cloud</dt><dd id="l-cloud">0 bytes</dd></div>
+            </dl>
+            <ul id="l-sent"><li>No photo has left this device</li></ul>
+            <button type="button" id="wipe">Delete everything from this device</button>
+          </section>
+        </aside>
       </div>
     </main>
+
+    <dialog id="price" aria-labelledby="price-title">
+      <form method="dialog" class="price">
+        <div class="section-bar">
+          <h2 id="price-title">Price</h2>
+          <button value="cancel" aria-label="Close">Close</button>
+        </div>
+        <div class="crop-stage" id="crop-stage">
+          <img id="crop-img" alt="" />
+          <div id="crop-box" class="crop-box" hidden></div>
+        </div>
+        <div class="crop-out">
+          <figure>
+            <canvas id="crop-preview" width="160" height="160" aria-label="What will be sent"></canvas>
+            <figcaption>Only this leaves your device</figcaption>
+          </figure>
+          <div class="crop-actions">
+            <button type="button" id="crop-send" class="primary">Send this crop</button>
+            <p id="price-result" role="status"></p>
+            <div id="price-search"></div>
+          </div>
+        </div>
+      </form>
+    </dialog>
 
     <div id="announcer" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
     <script type="module" src="/src/main.ts"></script>
