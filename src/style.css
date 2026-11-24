@@ -164,3 +164,6 @@ dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 #price-result { margin: 0; font-weight: 700; }
 .devices { display: flex; gap: var(--s2); flex-wrap: wrap; }
 .devices button, .devices label.button { font-size: 0.8rem; min-height: 36px; padding: var(--s1) var(--s3); }
+.room-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--s2); }
+.room-bar h3 { margin: 0; }
+.keep-all { min-height: 32px; padding: 2px var(--s3); font-size: 0.78rem; }

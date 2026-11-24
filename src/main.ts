@@ -398,7 +398,12 @@ function render() {
   $('list-count').textContent = visible.length ? `${visible.filter((i) => i.decision === 'keep').length} kept of ${visible.length}` : '';
   const itemsByRoom = new Map<string, Item[]>();
   for (const it of visible) itemsByRoom.set(it.room, [...(itemsByRoom.get(it.room) ?? []), it]);
-  $('items').replaceChildren(...[...itemsByRoom].map(([room, its]) => el('section', { className: 'item-room' }, el('h3', {}, room), el('ul', {}, ...its.map(itemRow)))));
+  $('items').replaceChildren(...[...itemsByRoom].map(([room, its]) => {
+    const all = el('button', { type: 'button', className: 'keep-all' }, 'Keep all');
+    all.setAttribute('aria-label', `Keep everything in ${room}`);
+    all.addEventListener('click', () => { for (const it of its) if (it.decision === 'pending') eachCopy(it.key, (i) => (i.decision = 'keep')); render(); });
+    return el('section', { className: 'item-room' }, el('div', { className: 'room-bar' }, el('h3', {}, room), its.some((i) => i.decision === 'pending') ? all : null), el('ul', {}, ...its.map(itemRow)));
+  }));
 
   // Claim maths.
   const limit = Number(limitInput.value.replace(/[^0-9.]/g, '')) || 0;
