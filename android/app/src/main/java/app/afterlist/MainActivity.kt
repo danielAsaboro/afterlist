@@ -123,7 +123,13 @@ fun App(vm: AppViewModel = viewModel()) {
         for (room in ROOMS) {
             val its = vm.items.filter { it.room == room }
             if (its.isEmpty()) continue
-            item { Text(room.replaceFirstChar { it.uppercase() }, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(room.replaceFirstChar { it.uppercase() }, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.weight(1f))
+                    if (its.any { it.decision == "pending" }) TextButton(onClick = { its.filter { it.decision == "pending" }.forEach { i -> vm.update(i.key) { it.copy(decision = "keep") } } }) { Text("Keep all") }
+                }
+            }
             items(its, key = { it.key }) { ItemRow(it, vm) { pricing = it } }
         }
         item {

@@ -68,8 +68,17 @@ struct ContentView: View {
                 ForEach(Room.allCases, id: \.self) { room in
                     let its = model.items.filter { $0.room == room }
                     if !its.isEmpty {
-                        Section(room.rawValue.capitalized) {
+                        Section {
                             ForEach(its) { it in ItemRow(item: it) { pricing = it } }
+                        } header: {
+                            HStack {
+                                Text(room.rawValue.capitalized)
+                                Spacer()
+                                if its.contains(where: { $0.decision == .pending }) {
+                                    Button("Keep all") { for it in its where it.decision == .pending { model.update(it.key) { $0.decision = .keep } } }
+                                        .font(.caption.bold()).textCase(nil)
+                                }
+                            }
                         }
                     }
                 }
