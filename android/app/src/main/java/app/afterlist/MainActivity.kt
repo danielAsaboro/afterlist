@@ -1,0 +1,288 @@
+package app.afterlist
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.launch
+import java.text.NumberFormat
+import java.util.Locale
+
+val DeviceGreen = Color(0xFF146C43)
+val CloudBlue = Color(0xFF0B57D0)
+fun usd(v: Double): String = NumberFormat.getCurrencyInstance(Locale.US).apply { maximumFractionDigits = 0 }.format(v)
+fun bytes(n: Int) = if (n < 1024) "$n bytes" else "%.1f KB".format(n / 1024.0)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                Surface(Modifier.fillMaxSize()) { App() }
+            }
+        }
+    }
+}
+
+@Composable
+fun SourceTag(source: Source, ms: Long? = null) {
+    val c = if (source == Source.ON_DEVICE) DeviceGreen else CloudBlue
+    Text(
+        if (source == Source.ON_DEVICE) "On this device" + (ms?.let { " · %.1f s".format(it / 1000.0) } ?: "") else "Cloud",
+        color = c, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+        modifier = Modifier.background(c.copy(alpha = 0.12f), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+    )
+}
+
+@Composable
+fun App(vm: AppViewModel = viewModel()) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    var line by remember { mutableStateOf("") }
+    var lineError by remember { mutableStateOf<String?>(null) }
+    var pricing by remember { mutableStateOf<Item?>(null) }
+    var confirmWipe by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(50)) { uris -> if (uris.isNotEmpty()) vm.add(uris) }
+
+    LazyColumn(Modifier.fillMaxSize().safeDrawingPadding(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Text("Afterlist", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+                Box(Modifier.size(8.dp).clip(RoundedCornerShape(4.dp)).background(if (vm.deviceReady) DeviceGreen else Color(0xFFE08A00)))
+                Spacer(Modifier.width(6.dp))
+                Text(vm.modelState, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (vm.canDownload) TextButton(onClick = { vm.download() }) { Text("Download on-device model") }
+        }
+        item {
+            Button(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                Text(if (vm.photos.isEmpty()) "Add photos and videos of your home" else "Add more", fontWeight = FontWeight.Bold)
+            }
+            if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+        }
+        if (vm.photos.isNotEmpty()) {
+            item {
+                Text("Photos · ${vm.photos.count { it.status == "done" }} of ${vm.photos.size} read on this phone", fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) { items(vm.photos, key = { it.id }) { PhotoCard(it, vm) } }
+            }
+        }
+        item {
+            Text("What you owned", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(line, { line = it }, Modifier.weight(1f), placeholder = { Text("Mum’s Yamaha upright piano, living room") }, singleLine = true)
+                Spacer(Modifier.width(8.dp))
+                Button(enabled = line.isNotBlank(), onClick = {
+                    val l = line.trim(); lineError = null
+                    scope.launch { runCatching { vm.addLine(l) }.onSuccess { line = "" }.onFailure { lineError = it.message } }
+                }) { Text("Add") }
+            }
+            lineError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+        }
+        for (room in ROOMS) {
+            val its = vm.items.filter { it.room == room }
+            if (its.isEmpty()) continue
+            item { Text(room.replaceFirstChar { it.uppercase() }, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            items(its, key = { it.key }) { ItemRow(it, vm) { pricing = it } }
+        }
+        item {
+            val pr = vm.policyResult()
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Claim", fontWeight = FontWeight.Bold)
+                    var limitText by remember { mutableStateOf(vm.limit.toLong().toString()) }
+                    OutlinedTextField(limitText, { limitText = it.filter(Char::isDigit); vm.limit = limitText.toDoubleOrNull() ?: 0.0; vm.save() }, label = { Text("Contents limit (USD)") }, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(vm.californiaTotalLoss, { vm.californiaTotalLoss = it; vm.save() }); Text("California total loss")
+                    }
+                    Row { Text("Listed"); Spacer(Modifier.weight(1f)); Text(usd(pr.listed)) }
+                    if (vm.californiaTotalLoss) Row { Text("Paid without a list"); Spacer(Modifier.weight(1f)); Text(usd(pr.advance)) }
+                    HorizontalDivider()
+                    Row { Text("Your list unlocks", fontWeight = FontWeight.Bold, fontSize = 18.sp); Spacer(Modifier.weight(1f)); Text(usd(pr.unlocks), fontWeight = FontWeight.Bold, fontSize = 18.sp) }
+                    if (pr.unpriced > 0) Text("${pr.unpriced} kept item${if (pr.unpriced > 1) "s" else ""} without a price", fontSize = 12.sp)
+                    Button(onClick = {
+                        val uri = FileProvider.getUriForFile(ctx, "app.afterlist.files", vm.exportFile())
+                        ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/csv").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Export list"))
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Export list") }
+                }
+            }
+        }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Where your data went", fontWeight = FontWeight.Bold)
+                Row { Text("Read on this phone"); Spacer(Modifier.weight(1f)); Text("${vm.photos.count { it.status == "done" }} photos") }
+                Row { Text("Sent to cloud"); Spacer(Modifier.weight(1f)); Text(bytes(vm.sent.sumOf { it.bytes })) }
+                if (vm.sent.isEmpty()) Text("No photo has left this phone", fontSize = 12.sp)
+                vm.sent.forEach { Text("${it.what} · ${bytes(it.bytes)}", fontSize = 12.sp) }
+                TextButton(onClick = { confirmWipe = true }) { Text("Delete everything from this phone", color = MaterialTheme.colorScheme.error) }
+            }
+        }
+    }
+    if (confirmWipe) AlertDialog(
+        onDismissRequest = { confirmWipe = false },
+        title = { Text("Delete every photo, item and price from this phone?") },
+        confirmButton = { TextButton(onClick = { vm.wipe(); confirmWipe = false }) { Text("Delete everything", color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton(onClick = { confirmWipe = false }) { Text("Cancel") } },
+    )
+    pricing?.let { PriceDialog(it, vm) { pricing = null } }
+}
+
+@Composable
+fun PhotoCard(p: Photo, vm: AppViewModel) {
+    val bmp = remember(p.id) { vm.bitmap(p.id) }
+    var menu by remember { mutableStateOf(false) }
+    Column(Modifier.width(180.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        bmp?.let {
+            Image(it.asImageBitmap(), null, contentScale = ContentScale.Crop,
+                modifier = Modifier.size(180.dp, 135.dp).clip(RoundedCornerShape(8.dp)).alpha(if (p.status == "waiting") 0.5f else 1f)
+                    .then(if (p.status == "scanning") Modifier.border(3.dp, DeviceGreen, RoundedCornerShape(8.dp)) else Modifier))
+        }
+        when (p.status) {
+            "done" -> SourceTag(Source.ON_DEVICE, p.ms)
+            "scanning" -> Text("Reading…", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            "failed" -> Text("Not read: ${p.error}", fontSize = 12.sp, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            else -> Text(if (vm.deviceReady) "Waiting" else "Needs on-device model", fontSize = 12.sp)
+        }
+        Box {
+            OutlinedButton(onClick = { menu = true }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(p.room.replaceFirstChar { it.uppercase() }, fontSize = 12.sp) }
+            DropdownMenu(menu, { menu = false }) { ROOMS.forEach { r -> DropdownMenuItem({ Text(r) }, { vm.setRoom(p.id, r); menu = false }) } }
+        }
+        Text(p.found.joinToString(", ") { if (it.count > 1) "${it.kind} ×${it.count}" else it.kind }, fontSize = 11.sp, maxLines = 4, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+fun ItemRow(it: Item, vm: AppViewModel, onPrice: () -> Unit) {
+    val uri = LocalUriHandler.current
+    var manual by remember(it.key) { mutableStateOf(it.manualUsd?.toLong()?.toString() ?: "") }
+    OutlinedCard(Modifier.fillMaxWidth().alpha(if (it.decision == "reject") 0.5f else 1f), border = BorderStroke(if (it.decision == "keep") 2.dp else 1.dp, if (it.decision == "keep") MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (it.count > 1) "${it.name.replaceFirstChar(Char::uppercase)} ×${it.count}" else it.name.replaceFirstChar(Char::uppercase), fontWeight = FontWeight.Bold)
+                Spacer(Modifier.width(8.dp))
+                Text(if (it.origin == "spoken") "From memory" else "${it.photoIds.size} photo${if (it.photoIds.size > 1) "s" else ""}" + if (it.devices.size > 1) " · ${it.devices.size} devices" else "", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.weight(1f))
+                if (it.unitPrice != null) Text(usd(it.lineTotal), fontWeight = FontWeight.Bold)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                FilterChip(it.decision == "keep", { vm.update(it.key) { i -> i.copy(decision = if (i.decision == "keep") "pending" else "keep") } }, { Text("Keep") })
+                FilterChip(it.decision == "reject", { vm.update(it.key) { i -> i.copy(decision = if (i.decision == "reject") "pending" else "reject") } }, { Text("Not ours") })
+                if (it.decision == "keep") {
+                    OutlinedTextField(manual, { v -> manual = v.filter(Char::isDigit); vm.update(it.key) { i -> i.copy(manualUsd = manual.toDoubleOrNull()) } }, Modifier.width(96.dp), placeholder = { Text("$") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Number))
+                    if (it.photoIds.isNotEmpty() && Ai.cloudConfigured) TextButton(onClick = onPrice) { Text(if (it.price == null) "Price" else "Re-price") }
+                }
+            }
+            it.price?.let { p ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SourceTag(p.source)
+                    Text("${listOf(p.make, p.model).filter(String::isNotBlank).joinToString(" ")} ${usd(p.usd)}", fontSize = 12.sp)
+                    p.sources.firstOrNull()?.let { s -> TextButton(onClick = { uri.openUri(s.uri) }) { Text(s.title, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
+                }
+            }
+        }
+    }
+}
+
+/** The owner drags a box around one item. Only that crop is sent, and it is shown before sending. */
+@Composable
+fun PriceDialog(item: Item, vm: AppViewModel, onClose: () -> Unit) {
+    val bmp = remember(item.key) { item.photoIds.firstOrNull()?.let { vm.bitmap(it) } } ?: return onClose()
+    var rect by remember { mutableStateOf(Rect(0.25f, 0.25f, 0.75f, 0.75f)) }
+    var size by remember { mutableStateOf(IntSize.Zero) }
+    var status by remember { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    fun crop(): Bitmap? {
+        val x = (rect.left * bmp.width).toInt().coerceIn(0, bmp.width - 1); val y = (rect.top * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+        val w = (rect.width * bmp.width).toInt().coerceIn(1, bmp.width - x); val h = (rect.height * bmp.height).toInt().coerceIn(1, bmp.height - y)
+        return if (w < 16 || h < 16) null else Bitmap.createBitmap(bmp, x, y, w, h)
+    }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Price: ${item.name}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.fillMaxWidth().aspectRatio(bmp.width.toFloat() / bmp.height).onSizeChanged { size = it }
+                    .pointerInput(Unit) {
+                        var start = Offset.Zero
+                        detectDragGestures(onDragStart = { start = it }) { change, _ ->
+                            val a = Offset(start.x / size.width, start.y / size.height)
+                            val b = Offset((change.position.x / size.width).coerceIn(0f, 1f), (change.position.y / size.height).coerceIn(0f, 1f))
+                            rect = Rect(minOf(a.x, b.x), minOf(a.y, b.y), maxOf(a.x, b.x), maxOf(a.y, b.y))
+                        }
+                    }) {
+                    Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize())
+                    Canvas(Modifier.fillMaxSize()) {
+                        val r = Rect(rect.left * this.size.width, rect.top * this.size.height, rect.right * this.size.width, rect.bottom * this.size.height)
+                        drawRect(Color.Black.copy(alpha = 0.55f), size = androidx.compose.ui.geometry.Size(this.size.width, r.top))
+                        drawRect(Color.Black.copy(alpha = 0.55f), topLeft = Offset(0f, r.bottom), size = androidx.compose.ui.geometry.Size(this.size.width, this.size.height - r.bottom))
+                        drawRect(Color.Black.copy(alpha = 0.55f), topLeft = Offset(0f, r.top), size = androidx.compose.ui.geometry.Size(r.left, r.height))
+                        drawRect(Color.Black.copy(alpha = 0.55f), topLeft = Offset(r.right, r.top), size = androidx.compose.ui.geometry.Size(this.size.width - r.right, r.height))
+                        drawRect(CloudBlue, topLeft = r.topLeft, size = r.size, style = Stroke(4f))
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    crop()?.let { c -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Image(c.asImageBitmap(), null, Modifier.size(96.dp))
+                        Text("Only this leaves your phone", fontSize = 11.sp, color = CloudBlue, fontWeight = FontWeight.Bold)
+                    } }
+                    Text(status, fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        confirmButton = {
+            Button(enabled = !sending, onClick = {
+                val c = crop() ?: return@Button
+                sending = true; status = "Searching…"
+                scope.launch {
+                    runCatching { vm.price(item.key, c) }
+                        .onSuccess { val p = vm.items.first { it.key == item.key }.price!!; status = "${listOf(p.make, p.model).filter(String::isNotBlank).joinToString(" ")} ${usd(p.usd)}" }
+                        .onFailure { status = "Not priced: ${it.message}" }
+                    sending = false
+                }
+            }) { Text("Send this crop") }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
+    )
+}

@@ -1,0 +1,92 @@
+package app.afterlist
+
+import kotlin.math.max
+import kotlin.math.min
+
+enum class Source { ON_DEVICE, IN_CLOUD }
+
+data class Found(val kind: String, val count: Int)
+
+data class Photo(
+    val id: String,
+    val name: String,
+    val device: String,
+    val room: String = "other",
+    val roomSetByUser: Boolean = false,
+    val status: String = "waiting", // waiting | scanning | done | failed
+    val ms: Long? = null,
+    val error: String? = null,
+    val found: List<Found> = emptyList(),
+)
+
+data class Link(val title: String, val uri: String)
+data class Price(val make: String, val model: String, val usd: Double, val sources: List<Link>, val source: Source, val bytesSent: Int)
+
+data class Item(
+    val key: String,
+    val room: String,
+    val kind: String,
+    val label: String? = null,
+    val count: Int,
+    val photoIds: List<String> = emptyList(),
+    val devices: List<String> = emptyList(),
+    val decision: String = "pending", // pending | keep | reject
+    val price: Price? = null,
+    val manualUsd: Double? = null,
+    val origin: String = "photo", // photo | spoken
+) {
+    val name get() = label ?: kind
+    val unitPrice get() = manualUsd ?: price?.usd
+    val lineTotal get() = (unitPrice ?: 0.0) * count
+}
+
+fun itemKey(room: String, kind: String, label: String? = null) = "$room|$kind|${label ?: ""}".lowercase()
+
+/** Same rules as web and iOS: one item per kind per room; count is the largest in any single photo. */
+fun mergeItems(photos: List<Photo>, previous: List<Item>): List<Item> {
+    val byKey = LinkedHashMap<String, Item>()
+    for (p in photos) {
+        if (p.status != "done") continue
+        for (f in p.found) {
+            val key = itemKey(p.room, f.kind)
+            val it = byKey[key] ?: Item(key = key, room = p.room, kind = f.kind, count = 0)
+            byKey[key] = it.copy(
+                count = max(it.count, f.count),
+                photoIds = if (p.id in it.photoIds) it.photoIds else it.photoIds + p.id,
+                devices = if (p.device in it.devices) it.devices else it.devices + p.device,
+            )
+        }
+    }
+    for (old in previous) {
+        val now = byKey[old.key]
+        if (now != null) byKey[old.key] = now.copy(decision = old.decision, price = old.price, manualUsd = old.manualUsd)
+        else if (old.origin == "spoken") byKey[old.key] = old
+    }
+    return byKey.values.sortedWith(compareBy({ it.room }, { it.kind }))
+}
+
+data class Policy(val listed: Double, val unpriced: Int, val advance: Double, val unlocks: Double)
+
+/** California SB 495: 60% of the contents limit, up to $350,000, paid without a list after a total loss. */
+fun policy(items: List<Item>, limit: Double, californiaTotalLoss: Boolean): Policy {
+    val kept = items.filter { it.decision == "keep" }
+    val listed = kept.sumOf { it.lineTotal }
+    val advance = if (californiaTotalLoss) min(0.6 * limit, 350_000.0) else 0.0
+    return Policy(listed, kept.count { it.unitPrice == null }, advance, max(0.0, min(listed, limit) - advance))
+}
+
+fun toCsv(items: List<Item>, photos: List<Photo>): String {
+    val names = photos.associate { it.id to it.name }
+    fun cell(s: String) = if (s.any { it == ',' || it == '"' || it == '\n' }) "\"${s.replace("\"", "\"\"")}\"" else s
+    val rows = mutableListOf(listOf("Room", "Item", "Make / model", "Quantity", "Unit replacement price (USD)", "Line total (USD)", "Price source", "Proof (photos)", "Found on"))
+    for (it in items.filter { it.decision == "keep" }) {
+        rows += listOf(
+            it.room, it.name, it.price?.let { listOf(it.make, it.model).filter(String::isNotBlank).joinToString(" ") } ?: "",
+            it.count.toString(), it.unitPrice?.let { "%.2f".format(it) } ?: "", if (it.lineTotal > 0) "%.2f".format(it.lineTotal) else "",
+            if (it.manualUsd != null) "Entered by owner" else it.price?.sources?.firstOrNull()?.uri ?: "",
+            if (it.origin == "spoken") "Owner statement" else it.photoIds.mapNotNull { names[it] }.joinToString("; "),
+            it.devices.joinToString("; "),
+        )
+    }
+    return rows.joinToString("\n") { r -> r.joinToString(",") { cell(it) } } + "\n"
+}
