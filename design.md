@@ -3,7 +3,7 @@
 Feel: quiet, plain, trustworthy. The family's own photos are the interface; the app's chrome stays out of the way.
 
 ## Principles
-- One flow: add photos → read on this device → keep or reject → price what you choose → export.
+- One flow: add photos → read on this device → keep or reject → find the model of what you choose → export.
 - Provenance on every result, in words, not only colour: "On this device · 6.2 s" or "Cloud".
 - Show exactly what leaves before it leaves (the crop preview), and count it afterwards (the ledger).
 - Never block the core flow on the model or the cloud: without an on-device model, typed items and export still work; without cloud, pricing is the only thing missing.
@@ -19,7 +19,7 @@ Feel: quiet, plain, trustworthy. The family's own photos are the interface; the 
 - Bar: product name, on-device model state (dot + words, download button, progress).
 - Open: one dashed drop zone.
 - Photos: grouped by room; each card shows the photo, provenance tag, room picker, the kinds found.
-- List: add-from-memory field (+ Speak where on-device speech exists), share/import between devices, items by room with Keep / Not ours, price cell (your price, or Price → crop dialog).
+- List: add-from-memory field (+ Speak where on-device speech exists), share/import between devices, items by room with Keep / Not ours, price cell (your price, or Find model → crop dialog → up to three candidates, each with This one / Close enough; None of these leaves your own price).
 - Claim: contents limit, California total loss, Listed / Paid without a list / Your list unlocks, Export.
 - Ledger: photos read on this device, bytes sent to cloud, what was sent; delete everything.
 

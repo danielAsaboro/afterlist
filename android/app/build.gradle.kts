@@ -45,4 +45,5 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("com.google.code.gson:gson:2.13.2")
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
 }

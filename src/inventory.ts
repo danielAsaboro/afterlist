@@ -25,6 +25,10 @@ export interface Price {
   sources: { title: string; uri: string }[];
   source: Source;
   bytesSent: number;
+  /** The owner's verdict on the cloud's candidate: this exact product, or a comparable one. */
+  match?: 'exact' | 'close';
+  url?: string;
+  why?: string;
 }
 
 export interface Item {
@@ -147,16 +151,37 @@ const csvCell = (v: string | number) => {
 /** Room-by-room list in the shape United Policyholders recommends (no required form; like items grouped). */
 export function toCsv(items: Item[], photos: Photo[]): string {
   const names = new Map(photos.map((p) => [p.id, p.name]));
-  const rows = [['Room', 'Item', 'Make / model', 'Quantity', 'Unit replacement price (USD)', 'Line total (USD)', 'Price source', 'Proof (photos)', 'Found on']];
+  const rows = [['Room', 'Item', 'Make / model', 'Match', 'Quantity', 'Unit replacement price (USD)', 'Line total (USD)', 'Price source', 'Proof (photos)', 'Found on']];
   for (const it of items.filter((i) => i.decision === 'keep')) {
     const mm = it.price ? [it.price.make, it.price.model].filter(Boolean).join(' ') : '';
     rows.push([
-      it.room, it.label ?? it.kind, mm, String(it.count),
+      it.room, it.label ?? it.kind, mm, it.price?.match === 'exact' ? 'Exact' : it.price ? 'Comparable' : '', String(it.count),
       unitPrice(it)?.toFixed(2) ?? '', lineTotal(it) ? lineTotal(it).toFixed(2) : '',
-      it.manualUsd !== undefined ? 'Entered by owner' : it.price?.sources[0]?.uri ?? '',
+      it.manualUsd !== undefined ? 'Entered by owner' : it.price?.url || it.price?.sources[0]?.uri || '',
       it.origin === 'spoken' ? 'Owner statement' : it.photoIds.map((id) => names.get(id) ?? id).join('; '),
       it.devices.join('; '),
     ]);
   }
   return rows.map((r) => r.map(csvCell).join(',')).join('\n') + '\n';
+}
+
+/** One product the cloud thinks the crop shows. The owner decides whether it is exact or only comparable. */
+export interface Candidate { make: string; model: string; usd: number; url: string; why: string }
+
+/** The model replies with JSON somewhere in its text (search grounding rules out a response schema). */
+export function parseCandidates(text: string): Candidate[] {
+  const a = text.indexOf('{'), b = text.lastIndexOf('}');
+  if (a < 0 || b < a) return [];
+  let json: { candidates?: Partial<Candidate>[] };
+  try { json = JSON.parse(text.slice(a, b + 1)); } catch { return []; }
+  return (Array.isArray(json.candidates) ? json.candidates : [])
+    .filter((c) => typeof c?.usd === 'number' && c.usd > 0)
+    .map((c) => ({ make: String(c.make ?? '').trim(), model: String(c.model ?? '').trim(), usd: Math.round(c.usd!), url: /^https?:\/\//.test(String(c.url ?? '')) ? String(c.url) : '', why: String(c.why ?? '').trim() }))
+    .slice(0, 3);
+}
+
+/** Printed text read on the device: trimmed of quotes, and dropped unless it has at least two letters or digits. */
+export function cleanPrinted(text: string): string {
+  const t = text.replace(/^[\s"'“”‘’]+|[\s"'“”‘’]+$/g, '').replace(/\s+/g, ' ').slice(0, 80);
+  return /[\p{L}\p{N}].*[\p{L}\p{N}]/u.test(t) ? t : '';
 }

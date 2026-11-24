@@ -10,7 +10,7 @@ Built with [Firebase AI Logic hybrid inference](https://firebase.google.com/docs
 2. **Each photo is read on this device.** The on-device model names the belongings it can see from a fixed list (sofa, television, piano…) and the room. A second on-device pass checks each one ("is there clearly a toaster in this photo?") and drops anything it can't confirm.
 3. **The list merges itself.** The same couch in 14 photos is one couch. Items are grouped by room, with the photos that prove them.
 4. **Say what the photos missed.** "Mum's Yamaha upright piano, living room" becomes an item.
-5. **Price only what you choose.** Draw a box around one item; the app shows you exactly that crop, and only that crop goes to Gemini in the cloud, which identifies it and finds a replacement price with Google Search, with sources.
+5. **Find the exact model, only for what you choose.** Draw a box around one item. The device reads any brand or model number printed on it, and shows you that text and the crop. Only those two go to Gemini in the cloud, which searches shops with Google Search and URL context and returns up to three matching products, each with a price, a link and the details that match. You say which one it is ("This one") or that it's a comparable replacement ("Close enough"); the export records which.
 6. **Export the claim list.** A room-by-room CSV, the total against your contents limit, and, in California, how much your list unlocks beyond the 60% paid without a list ([SB 495](https://legiscan.com/CA/text/SB495/2025)).
 
 Every result says where it ran ("On this device · 6.2 s" or "Cloud"), and a ledger counts every byte that left the device.
@@ -21,7 +21,8 @@ Every result says where it ran ("On this device · 6.2 s" or "Cloud"), and a led
 |---|---|---|
 | Read a photo or video frame | **On-device only** (`ONLY_ON_DEVICE`) — no cloud fallback, ever | Years of family photos show kids, IDs, the layout of the home and where the valuables were. They must never be uploaded. |
 | Turn a spoken or typed sentence into an item | **On-device first** (`PREFER_ON_DEVICE`, iOS `HybridModel(primary: systemModel, secondary: gemini)`) | Fast and private; only the owner's own words can fall back. |
-| Identify one item and price it | **Cloud only** (`ONLY_IN_CLOUD` + Google Search grounding) | Needs the live web, which only the cloud has. Only the owner-drawn crop of one object is sent, and it is shown before sending. |
+| Read printed brand or model text on a crop | **On-device only** (web: Gemini Nano; iOS: Vision; Android: ML Kit) | Turns a lookalike hunt into a text search without sending anything. |
+| Identify one item and price it | **Cloud only** (`ONLY_IN_CLOUD` + Google Search + URL context) | Needs the live web, which only the cloud has. Only the owner-drawn crop of one object and its printed text are sent, both shown before sending. The owner picks from up to three candidates. |
 
 Without a Firebase project the apps still work fully on-device (scan, merge, voice, export); pricing is simply off.
 

@@ -140,10 +140,16 @@ final class AppModel {
         change(&items[i]); save()
     }
 
-    func price(_ key: String, crop: UIImage) async throws {
-        guard let it = items.first(where: { $0.key == key }) else { return }
-        let p = try await Cloud.price(crop: crop, kind: it.kind, label: it.label)
-        sent.append(SentEntry(what: "Crop of \(it.name)", bytes: p.bytesSent))
+    func identify(_ key: String, crop: UIImage, printed: String) async throws -> Cloud.Identified {
+        guard let it = items.first(where: { $0.key == key }) else { throw Cloud.CloudError.noMatch }
+        let r = try await Cloud.identify(crop: crop, kind: it.kind, label: it.label, printed: printed)
+        sent.append(SentEntry(what: "Crop of \(it.name)\(printed.isEmpty ? "" : " + printed text")", bytes: r.bytesSent))
+        return r
+    }
+
+    /// The owner picked a candidate: this exact product, or a comparable one.
+    func choose(_ key: String, _ c: Candidate, _ match: Price.Match, from r: Cloud.Identified) {
+        let p = Price(make: c.make, model: c.model, usd: c.usd, sources: r.sources, source: .inCloud, bytesSent: r.bytesSent, match: match, url: c.url.isEmpty ? nil : c.url, why: c.why.isEmpty ? nil : c.why)
         update(key) { $0.price = p; if $0.decision == .pending { $0.decision = .keep } }
     }
 

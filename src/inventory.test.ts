@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { combine, mergeItems, parseShared, policy, toCsv, toShared, type Item, type Photo } from './inventory';
+import { cleanPrinted, combine, mergeItems, parseCandidates, parseShared, policy, toCsv, toShared, type Item, type Photo } from './inventory';
 
 const photo = (id: string, room: Photo['room'], found: Photo['found'], device = 'This laptop'): Photo => ({ id, name: `${id}.jpg`, url: '', room, device, status: 'done', found });
 
@@ -80,5 +80,33 @@ describe('sharing between devices', () => {
   });
   it('rejects files that are not Afterlist lists', () => {
     expect(() => parseShared('{"hello":1}')).toThrow('Not an Afterlist file');
+  });
+});
+
+describe('parseCandidates', () => {
+  it('reads candidates from text around JSON, drops unpriced ones and bad links, keeps three', () => {
+    const text = 'Here you go:\n```json\n' + JSON.stringify({ candidates: [
+      { make: 'IKEA', model: 'POÄNG', usd: 129.4, url: 'https://www.ikea.com/p/poang', why: 'bent birch frame, cushion' },
+      { make: 'X', model: 'Y', usd: 0, url: 'https://a' },
+      { make: 'Z', model: '', usd: 99, url: 'javascript:alert(1)' },
+      { make: 'A', usd: 10 }, { make: 'B', usd: 11 },
+    ] }) + '\n```';
+    const c = parseCandidates(text);
+    expect(c.map((x) => x.make)).toEqual(['IKEA', 'Z', 'A']);
+    expect(c[0]).toEqual({ make: 'IKEA', model: 'POÄNG', usd: 129, url: 'https://www.ikea.com/p/poang', why: 'bent birch frame, cushion' });
+    expect(c[1].url).toBe('');
+  });
+  it('returns nothing for prose or broken JSON', () => {
+    expect(parseCandidates('I could not find it')).toEqual([]);
+    expect(parseCandidates('{"candidates": [')).toEqual([]);
+  });
+});
+
+describe('cleanPrinted', () => {
+  it('keeps real text and drops stray marks', () => {
+    expect(cleanPrinted(' "SONY  BRAVIA KD-55X80K" ')).toBe('SONY BRAVIA KD-55X80K');
+    expect(cleanPrinted('"')).toBe('');
+    expect(cleanPrinted('A')).toBe('');
+    expect(cleanPrinted('')).toBe('');
   });
 });

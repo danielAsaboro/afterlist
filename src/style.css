@@ -167,3 +167,20 @@ dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 .room-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--s2); }
 .room-bar h3 { margin: 0; }
 .keep-all { min-height: 32px; padding: 2px var(--s3); font-size: 0.78rem; }
+
+/* Identify: candidates the owner confirms */
+.printed { margin: 0; font-size: 0.85rem; display: flex; gap: var(--s1); align-items: center; flex-wrap: wrap; }
+.candidates { list-style: none; margin: var(--s4) 0 0; padding: 0; display: grid; gap: var(--s2); }
+.candidate { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--radius); padding: var(--s3); display: grid; gap: var(--s2); }
+.candidate-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--s3); }
+.candidate-head a, .candidate-head strong { font-weight: 700; color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
+.candidate-head a { text-decoration: underline; text-decoration-color: var(--cloud); text-underline-offset: 3px; }
+.candidate-usd { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.candidate-why { margin: 0; font-size: 0.85rem; color: var(--ink-2); }
+.candidate-actions { display: flex; gap: var(--s2); }
+.candidate-actions button { min-height: 40px; padding: var(--s1) var(--s4); font-size: 0.85rem; }
+.candidate-none { display: flex; justify-content: flex-end; }
+button.quiet { border-color: transparent; background: none; color: var(--ink-2); }
+.match { font-size: 0.75rem; font-weight: 700; padding: 1px var(--s2); border-radius: var(--radius); border: 1px solid var(--rule); color: var(--ink-2); }
+.match.exact { color: var(--ink); border-color: var(--ink); }
+@media (max-width: 520px) { .crop-out { flex-direction: column; align-items: stretch; } .crop-out figure { justify-items: start; } }

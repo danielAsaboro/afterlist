@@ -2,7 +2,8 @@ import { initializeApp } from 'firebase/app';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, type LanguageModelCreateOptions } from 'firebase/ai';
 import { KINDS, ROOMS, isKind, isRoom, type Room } from './vocab';
-import type { Price, Source } from './inventory';
+import { cleanPrinted, parseCandidates, type Candidate, type Source } from './inventory';
+export type { Candidate };
 
 const env = import.meta.env;
 const firebaseConfig = {
@@ -128,23 +129,41 @@ export async function parseLine(line: string, allowCloud: boolean) {
   return { room: isRoom(out.room) ? out.room : ('other' as Room), kind: out.kind, name: out.name.trim() || line, count: Math.max(1, out.count || 1), ms: Math.round(performance.now() - t0), source: sourceOf(r.response), bytesSent: r.response.inferenceSource === 'in_cloud' ? new Blob([line]).size : 0 };
 }
 
-// ---------- 3. Price one item: ONLY_IN_CLOUD with Google Search grounding. Only the owner-approved crop leaves. ----------
-const priceModel = getGenerativeModel(ai, { mode: InferenceMode.ONLY_IN_CLOUD, inCloudParams: { model: CLOUD_MODEL, tools: [{ googleSearch: {} }], generationConfig: { temperature: 0.2 } } });
+// ---------- 3. Identify one item: label text read on-device, then candidates from the cloud with search. ----------
+// Only the owner-approved crop and the text read from it leave the device.
+const labelSchema = { type: 'object', properties: { text: { type: 'string', maxLength: 80 } }, required: ['text'] };
+const LABEL_PROMPT = 'Copy any brand name, model name or model number printed on the item in this photo, exactly as written. Use "" if none is readable. Do not guess.';
+const labelModel = getGenerativeModel(ai, { mode: InferenceMode.ONLY_ON_DEVICE, onDeviceParams: { createOptions: imageOptions, promptOptions: { responseConstraint: labelSchema } } });
 
-const PRICE_PROMPT = (kind: string, label?: string) => `This cropped photo shows one household item (${label ?? kind}) that was lost and must be listed on a home insurance contents claim.
-Identify its make and model if you can tell, otherwise describe it in a few words. Then search for what it costs to buy a comparable new one today in the United States.
-Reply with only this JSON, no prose: {"make": string, "model": string, "usd": number}
-Use "" for make or model you cannot tell. usd is one typical new replacement price in US dollars.`;
+/** Printed text turns a lookalike hunt into a text search. Read on this device; '' when nothing is readable or no model. */
+export async function readLabel(cropBase64: string): Promise<string> {
+  if (!(await deviceAvailable())) return '';
+  try {
+    const r = await labelModel.generateContent([LABEL_PROMPT, imagePart(cropBase64)]);
+    return cleanPrinted((JSON.parse(r.response.text()) as { text?: string }).text ?? '');
+  } catch {
+    return '';
+  }
+}
 
-export async function priceItem(cropBase64: string, kind: string, label?: string): Promise<Price & { searchHtml?: string }> {
+const identifyModel = getGenerativeModel(ai, { mode: InferenceMode.ONLY_IN_CLOUD, inCloudParams: { model: CLOUD_MODEL, tools: [{ googleSearch: {} }, { urlContext: {} }], generationConfig: { temperature: 0.2 } } });
+
+export const IDENTIFY_PROMPT = (kind: string, label: string | undefined, printed: string) => `This cropped photo shows one household item (${label ?? kind}) that was lost in a fire, flood or burglary. The owner must list it on a home insurance contents claim.
+${printed ? `Text printed on the item: "${printed}". Treat it as the strongest evidence.\n` : ''}Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match.
+Reply with only this JSON, no prose:
+{"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
+Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words. If you cannot find the exact product, give the closest comparable new products.`;
+
+export interface Identified { candidates: Candidate[]; sources: { title: string; uri: string }[]; source: Source; bytesSent: number; searchHtml?: string }
+
+export async function identifyItem(cropBase64: string, kind: string, label: string | undefined, printed: string): Promise<Identified> {
   if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment');
-  const r = await priceModel.generateContent([PRICE_PROMPT(kind, label), imagePart(cropBase64)]);
-  const text = r.response.text();
-  const json = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)) as { make?: string; model?: string; usd?: number };
+  const r = await identifyModel.generateContent([IDENTIFY_PROMPT(kind, label, printed), imagePart(cropBase64)]);
+  const candidates = parseCandidates(r.response.text());
+  if (!candidates.length) throw new Error('No match found');
   const meta = r.response.candidates?.[0]?.groundingMetadata;
   const sources = (meta?.groundingChunks ?? []).flatMap((c) => (c.web?.uri ? [{ title: c.web.title ?? c.web.uri, uri: c.web.uri }] : [])).slice(0, 3);
-  if (!(typeof json.usd === 'number' && json.usd > 0)) throw new Error('No price found');
-  return { make: json.make ?? '', model: json.model ?? '', usd: Math.round(json.usd), sources, source: sourceOf(r.response), bytesSent: Math.round((cropBase64.length * 3) / 4), searchHtml: meta?.searchEntryPoint?.renderedContent };
+  return { candidates, sources, source: sourceOf(r.response), bytesSent: Math.round((cropBase64.length * 3) / 4) + new Blob([printed]).size, searchHtml: meta?.searchEntryPoint?.renderedContent };
 }
 
 // ---------- on-device model state ----------

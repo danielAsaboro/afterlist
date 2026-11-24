@@ -33,8 +33,9 @@ struct ContentView: View {
                         Circle().fill(model.deviceReady ? deviceGreen : .orange).frame(width: 8, height: 8)
                         Text(model.modelState).font(.subheadline).foregroundStyle(.secondary)
                     }
+                    let addTitle = model.photos.isEmpty ? "Add photos and videos of your home" : "Add more"
                     PhotosPicker(selection: $picks, matching: .any(of: [.images, .videos]), photoLibrary: .shared()) {
-                        Label(model.photos.isEmpty ? "Add photos and videos of your home" : "Add more", systemImage: "photo.on.rectangle.angled")
+                        Label(addTitle, systemImage: "photo.on.rectangle.angled")
                             .font(.headline)
                     }
                     .onChange(of: picks) { _, new in
@@ -175,15 +176,21 @@ struct ItemRow: View {
                 if item.decision == .keep {
                     TextField("$", text: $manual).keyboardType(.decimalPad).frame(width: 70).textFieldStyle(.roundedBorder)
                         .onSubmit { model.update(item.key) { $0.manualUsd = Double(manual) } }
-                    if !item.photoIds.isEmpty && Cloud.configured { Button(item.price == nil ? "Price" : "Re-price", action: onPrice).buttonStyle(.bordered) }
+                    if !item.photoIds.isEmpty && Cloud.configured { Button(item.price == nil ? "Find model" : "Change", action: onPrice).buttonStyle(.bordered) }
                 }
             }
             .font(.subheadline)
             if let p = item.price {
                 HStack(spacing: 6) {
                     SourceTag(source: p.source)
-                    Text("\([p.make, p.model].filter { !$0.isEmpty }.joined(separator: " ")) \(p.usd, format: .currency(code: "USD").precision(.fractionLength(0)))").font(.caption)
-                    if let s = p.sources.first, let u = URL(string: s.uri) { Link(s.title, destination: u).font(.caption).lineLimit(1) }
+                    if let m = p.match { MatchTag(match: m) }
+                    let name = [p.make, p.model].filter { !$0.isEmpty }.joined(separator: " ")
+                    if let u = URL(string: p.url ?? p.sources.first?.uri ?? "") {
+                        Link(name.isEmpty ? item.name : name, destination: u).font(.caption.bold()).lineLimit(1)
+                    } else {
+                        Text(name.isEmpty ? item.name : name).font(.caption.bold()).lineLimit(1)
+                    }
+                    Text(p.usd, format: .currency(code: "USD").precision(.fractionLength(0))).font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -193,15 +200,29 @@ struct ItemRow: View {
     }
 }
 
-/// The owner drags a box around one item. Only that crop is sent, and it is shown before sending.
+struct MatchTag: View {
+    let match: Price.Match
+    var body: some View {
+        Text(match == .exact ? "Exact" : "Comparable")
+            .font(.caption2.bold())
+            .padding(.horizontal, 6).padding(.vertical, 1)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(match == .exact ? Color.primary : Color.secondary.opacity(0.5)))
+            .foregroundStyle(match == .exact ? .primary : .secondary)
+    }
+}
+
+/// The owner drags a box around one item. Printed text is read on the iPhone; only the crop and that text are sent.
+/// The cloud returns up to three products and the owner says which one it is, or that it is only close.
 struct PriceSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let item: Item
     @State private var rect = CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
-    @State private var start: CGPoint?
     @State private var status = ""
     @State private var sending = false
+    @State private var printed = ""
+    @State private var readSeq = 0
+    @State private var result: Cloud.Identified?
 
     var image: UIImage? { item.photoIds.first.flatMap { model.image($0) } }
 
@@ -213,57 +234,103 @@ struct PriceSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                if let img = image {
-                    Image(uiImage: img).resizable().scaledToFit()
-                        .overlay {
-                            GeometryReader { g in
-                                let s = g.size
-                                Path { p in
-                                    p.addRect(CGRect(origin: .zero, size: s))
-                                    p.addRect(CGRect(x: rect.minX * s.width, y: rect.minY * s.height, width: rect.width * s.width, height: rect.height * s.height))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let img = image {
+                        Image(uiImage: img).resizable().scaledToFit()
+                            .overlay {
+                                GeometryReader { g in
+                                    let s = g.size
+                                    Path { p in
+                                        p.addRect(CGRect(origin: .zero, size: s))
+                                        p.addRect(CGRect(x: rect.minX * s.width, y: rect.minY * s.height, width: rect.width * s.width, height: rect.height * s.height))
+                                    }
+                                    .fill(.black.opacity(0.55), style: FillStyle(eoFill: true))
+                                    Rectangle().stroke(cloudBlue, lineWidth: 2)
+                                        .frame(width: rect.width * s.width, height: rect.height * s.height)
+                                        .position(x: rect.midX * s.width, y: rect.midY * s.height)
+                                    Color.clear.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 2)
+                                        .onChanged { v in
+                                            let a = CGPoint(x: v.startLocation.x / s.width, y: v.startLocation.y / s.height)
+                                            let b = CGPoint(x: min(max(v.location.x / s.width, 0), 1), y: min(max(v.location.y / s.height, 0), 1))
+                                            rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+                                        }
+                                        .onEnded { _ in readPrinted() })
                                 }
-                                .fill(.black.opacity(0.55), style: FillStyle(eoFill: true))
-                                Rectangle().stroke(cloudBlue, lineWidth: 2)
-                                    .frame(width: rect.width * s.width, height: rect.height * s.height)
-                                    .position(x: rect.midX * s.width, y: rect.midY * s.height)
-                                Color.clear.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 2).onChanged { v in
-                                    let a = CGPoint(x: v.startLocation.x / s.width, y: v.startLocation.y / s.height)
-                                    let b = CGPoint(x: min(max(v.location.x / s.width, 0), 1), y: min(max(v.location.y / s.height, 0), 1))
-                                    rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
-                                })
                             }
+                    }
+                    HStack(alignment: .top, spacing: 16) {
+                        VStack(spacing: 4) {
+                            if let c = crop { Image(uiImage: c).resizable().scaledToFit().frame(width: 110, height: 110).background(.quaternary) }
+                            Text("Only this leaves your iPhone").font(.caption.bold()).foregroundStyle(cloudBlue)
                         }
-                }
-                HStack(alignment: .top, spacing: 16) {
-                    VStack(spacing: 4) {
-                        if let c = crop { Image(uiImage: c).resizable().scaledToFit().frame(width: 110, height: 110).background(.quaternary) }
-                        Text("Only this leaves your iPhone").font(.caption.bold()).foregroundStyle(cloudBlue)
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !printed.isEmpty {
+                                HStack(spacing: 6) { SourceTag(source: .onDevice); Text("“\(printed)”").font(.subheadline) }
+                            }
+                            Button(sending ? "Searching shops…" : "Find it") { send() }
+                                .buttonStyle(.borderedProminent).disabled(sending || rect.width < 0.05)
+                            if !status.isEmpty { Text(status).font(.subheadline.bold()) }
+                        }
                     }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Button(sending ? "Searching…" : "Send this crop") { send() }.buttonStyle(.borderedProminent).disabled(sending || rect.width < 0.05)
-                        Text(status).font(.subheadline.bold())
+                    if let r = result {
+                        ForEach(r.candidates) { c in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    if let u = URL(string: c.url), !c.url.isEmpty {
+                                        Link(c.name.isEmpty ? item.name : c.name, destination: u).font(.body.bold())
+                                    } else {
+                                        Text(c.name.isEmpty ? item.name : c.name).font(.body.bold())
+                                    }
+                                    Spacer()
+                                    Text(c.usd, format: .currency(code: "USD").precision(.fractionLength(0))).bold().monospacedDigit()
+                                }
+                                if !c.why.isEmpty { Text(c.why).font(.subheadline).foregroundStyle(.secondary) }
+                                HStack {
+                                    Button("This one") { choose(c, .exact, r) }.buttonStyle(.borderedProminent)
+                                    Button("Close enough") { choose(c, .close, r) }.buttonStyle(.bordered)
+                                }
+                            }
+                            .padding(12)
+                            .background(.background.secondary, in: .rect(cornerRadius: 10))
+                        }
+                        HStack { Spacer(); Button("None of these") { dismiss() }.foregroundStyle(.secondary) }
                     }
                 }
-                Spacer()
+                .padding()
             }
-            .padding()
-            .navigationTitle("Price: \(item.name)")
+            .navigationTitle(item.name.capitalized)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Close") { dismiss() } }
+            .task { readPrinted() }
         }
+    }
+
+    private func readPrinted() {
+        guard let c = crop else { return }
+        printed = ""
+        readSeq += 1
+        let seq = readSeq
+        Task {
+            let text = await LabelReader.read(c)
+            if seq == readSeq { printed = text }
+        }
+    }
+
+    private func choose(_ c: Candidate, _ match: Price.Match, _ r: Cloud.Identified) {
+        model.choose(item.key, c, match, from: r)
+        dismiss()
     }
 
     private func send() {
         guard let c = crop else { return }
         sending = true
+        status = ""
+        result = nil
         Task {
             defer { sending = false }
-            do {
-                try await model.price(item.key, crop: c)
-                if let p = model.items.first(where: { $0.key == item.key })?.price {
-                    status = "\([p.make, p.model].filter { !$0.isEmpty }.joined(separator: " ")) \(p.usd.formatted(.currency(code: "USD").precision(.fractionLength(0))))"
-                }
-            } catch { status = "Not priced: \(error.localizedDescription)" }
+            do { result = try await model.identify(item.key, crop: c, printed: printed) }
+            catch { status = "Nothing found: \(error.localizedDescription)" }
         }
     }
 }

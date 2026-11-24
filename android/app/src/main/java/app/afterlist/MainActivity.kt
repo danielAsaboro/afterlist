@@ -14,6 +14,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -58,7 +61,21 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+            // Same paper-and-ink palette as the web app (design.md); colour is kept for where something ran.
+            val dark = isSystemInDarkTheme()
+            val scheme = if (dark) darkColorScheme(
+                primary = Color(0xFFF1EFE9), onPrimary = Color(0xFF161615), background = Color(0xFF161615), surface = Color(0xFF161615),
+                onSurface = Color(0xFFF1EFE9), onSurfaceVariant = Color(0xFFB4B0A6), surfaceVariant = Color(0xFF1F1F1D),
+                surfaceContainer = Color(0xFF1F1F1D), surfaceContainerHigh = Color(0xFF242422), surfaceContainerHighest = Color(0xFF2A2A27),
+                outline = Color(0xFF55534E), outlineVariant = Color(0xFF34332F), secondaryContainer = Color(0xFF34332F), onSecondaryContainer = Color(0xFFF1EFE9), error = Color(0xFFF2A097),
+            ) else lightColorScheme(
+                primary = Color(0xFF1B1B1A), onPrimary = Color(0xFFFBFAF7), background = Color(0xFFFBFAF7), surface = Color(0xFFFBFAF7),
+                onSurface = Color(0xFF1B1B1A), onSurfaceVariant = Color(0xFF55534E), surfaceVariant = Color(0xFFFFFFFF),
+                surfaceContainer = Color(0xFFFFFFFF), surfaceContainerHigh = Color(0xFFFFFFFF), surfaceContainerHighest = Color(0xFFF3F1EC),
+                outline = Color(0xFFB9B5AB), outlineVariant = Color(0xFFDEDBD3), secondaryContainer = Color(0xFFE9E6DE), onSecondaryContainer = Color(0xFF1B1B1A), error = Color(0xFFA3261A),
+            )
+            val corner = RoundedCornerShape(6.dp)
+            MaterialTheme(colorScheme = scheme, shapes = Shapes(extraSmall = corner, small = corner, medium = RoundedCornerShape(10.dp), large = RoundedCornerShape(12.dp))) {
                 Surface(Modifier.fillMaxSize()) { App() }
             }
         }
@@ -111,7 +128,7 @@ fun App(vm: AppViewModel = viewModel()) {
         item {
             Text("What you owned", fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(line, { line = it }, Modifier.weight(1f), placeholder = { Text("Mum’s Yamaha upright piano, living room") }, singleLine = true)
+                OutlinedTextField(line, { line = it }, Modifier.weight(1f), placeholder = { Text("Mum’s Yamaha piano, lounge", maxLines = 1, overflow = TextOverflow.Ellipsis) }, singleLine = true)
                 Spacer(Modifier.width(8.dp))
                 Button(enabled = line.isNotBlank(), onClick = {
                     val l = line.trim(); lineError = null
@@ -185,17 +202,17 @@ fun PhotoCard(p: Photo, vm: AppViewModel) {
     Column(Modifier.width(180.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         bmp?.let {
             Image(it.asImageBitmap(), null, contentScale = ContentScale.Crop,
-                modifier = Modifier.size(180.dp, 135.dp).clip(RoundedCornerShape(8.dp)).alpha(if (p.status == "waiting") 0.5f else 1f)
+                modifier = Modifier.size(180.dp, 135.dp).clip(RoundedCornerShape(8.dp))
                     .then(if (p.status == "scanning") Modifier.border(3.dp, DeviceGreen, RoundedCornerShape(8.dp)) else Modifier))
         }
         when (p.status) {
             "done" -> SourceTag(Source.ON_DEVICE, p.ms)
             "scanning" -> Text("Reading…", fontSize = 12.sp, fontWeight = FontWeight.Bold)
             "failed" -> Text("Not read: ${p.error}", fontSize = 12.sp, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            else -> Text(if (vm.deviceReady) "Waiting" else "Needs on-device model", fontSize = 12.sp)
+            else -> Text(if (vm.deviceReady) "Waiting" else "Not read yet", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Box {
-            OutlinedButton(onClick = { menu = true }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(p.room.replaceFirstChar { it.uppercase() }, fontSize = 12.sp) }
+            OutlinedButton(onClick = { menu = true }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp), modifier = Modifier.height(32.dp)) { Text(p.room.replaceFirstChar { it.uppercase() } + " ▾", fontSize = 12.sp) }
             DropdownMenu(menu, { menu = false }) { ROOMS.forEach { r -> DropdownMenuItem({ Text(r) }, { vm.setRoom(p.id, r); menu = false }) } }
         }
         Text(p.found.joinToString(", ") { if (it.count > 1) "${it.kind} ×${it.count}" else it.kind }, fontSize = 11.sp, maxLines = 4, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -220,43 +237,64 @@ fun ItemRow(it: Item, vm: AppViewModel, onPrice: () -> Unit) {
                 FilterChip(it.decision == "reject", { vm.update(it.key) { i -> i.copy(decision = if (i.decision == "reject") "pending" else "reject") } }, { Text("Not ours") })
                 if (it.decision == "keep") {
                     OutlinedTextField(manual, { v -> manual = v.filter(Char::isDigit); vm.update(it.key) { i -> i.copy(manualUsd = manual.toDoubleOrNull()) } }, Modifier.width(96.dp), placeholder = { Text("$") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Number))
-                    if (it.photoIds.isNotEmpty() && Ai.cloudConfigured) TextButton(onClick = onPrice) { Text(if (it.price == null) "Price" else "Re-price") }
+                    if (it.photoIds.isNotEmpty() && Ai.cloudConfigured) TextButton(onClick = onPrice) { Text(if (it.price == null) "Find model" else "Change") }
                 }
             }
             it.price?.let { p ->
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     SourceTag(p.source)
-                    Text("${listOf(p.make, p.model).filter(String::isNotBlank).joinToString(" ")} ${usd(p.usd)}", fontSize = 12.sp)
-                    p.sources.firstOrNull()?.let { s -> TextButton(onClick = { uri.openUri(s.uri) }) { Text(s.title, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
+                    p.match?.let { m -> MatchTag(m) }
+                    val name = listOf(p.make, p.model).filter(String::isNotBlank).joinToString(" ").ifBlank { it.name }
+                    val href = p.url ?: p.sources.firstOrNull()?.uri
+                    if (href != null) TextButton(onClick = { uri.openUri(href) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text(name, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    else Text(name, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(usd(p.usd), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
     }
 }
 
-/** The owner drags a box around one item. Only that crop is sent, and it is shown before sending. */
+@Composable
+fun MatchTag(match: String) {
+    val exact = match == "exact"
+    Text(if (exact) "Exact" else "Comparable", fontSize = 11.sp, fontWeight = FontWeight.Bold,
+        color = if (exact) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.border(1.dp, if (exact) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 1.dp))
+}
+
+/**
+ * The owner drags a box around one item. Printed text is read on the phone; only the crop and that text are sent.
+ * The cloud returns up to three products and the owner says which one it is, or that it is only close.
+ */
 @Composable
 fun PriceDialog(item: Item, vm: AppViewModel, onClose: () -> Unit) {
     val bmp = remember(item.key) { item.photoIds.firstOrNull()?.let { vm.bitmap(it) } } ?: return onClose()
+    val uri = LocalUriHandler.current
     var rect by remember { mutableStateOf(Rect(0.25f, 0.25f, 0.75f, 0.75f)) }
+    var settled by remember { mutableStateOf(rect) }
     var size by remember { mutableStateOf(IntSize.Zero) }
     var status by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
+    var printed by remember { mutableStateOf("") }
+    var result by remember { mutableStateOf<Ai.Identified?>(null) }
     val scope = rememberCoroutineScope()
-    fun crop(): Bitmap? {
-        val x = (rect.left * bmp.width).toInt().coerceIn(0, bmp.width - 1); val y = (rect.top * bmp.height).toInt().coerceIn(0, bmp.height - 1)
-        val w = (rect.width * bmp.width).toInt().coerceIn(1, bmp.width - x); val h = (rect.height * bmp.height).toInt().coerceIn(1, bmp.height - y)
+    fun crop(r: Rect = rect): Bitmap? {
+        val x = (r.left * bmp.width).toInt().coerceIn(0, bmp.width - 1); val y = (r.top * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+        val w = (r.width * bmp.width).toInt().coerceIn(1, bmp.width - x); val h = (r.height * bmp.height).toInt().coerceIn(1, bmp.height - y)
         return if (w < 16 || h < 16) null else Bitmap.createBitmap(bmp, x, y, w, h)
     }
+    // Read printed text on this phone each time the crop settles, so the owner sees it before anything is sent.
+    LaunchedEffect(settled) { printed = ""; crop(settled)?.let { printed = Ai.readLabel(it) } }
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("Price: ${item.name}") },
+        title = { Text(item.name.replaceFirstChar(Char::uppercase), maxLines = 1, overflow = TextOverflow.Ellipsis) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Box(Modifier.fillMaxWidth().aspectRatio(bmp.width.toFloat() / bmp.height).onSizeChanged { size = it }
                     .pointerInput(Unit) {
                         var start = Offset.Zero
-                        detectDragGestures(onDragStart = { start = it }) { change, _ ->
+                        detectDragGestures(onDragStart = { start = it }, onDragEnd = { settled = rect }) { change, _ ->
                             val a = Offset(start.x / size.width, start.y / size.height)
                             val b = Offset((change.position.x / size.width).coerceIn(0f, 1f), (change.position.y / size.height).coerceIn(0f, 1f))
                             rect = Rect(minOf(a.x, b.x), minOf(a.y, b.y), maxOf(a.x, b.x), maxOf(a.y, b.y))
@@ -272,27 +310,50 @@ fun PriceDialog(item: Item, vm: AppViewModel, onClose: () -> Unit) {
                         drawRect(CloudBlue, topLeft = r.topLeft, size = r.size, style = Stroke(4f))
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
                     crop()?.let { c -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Image(c.asImageBitmap(), null, Modifier.size(96.dp))
                         Text("Only this leaves your phone", fontSize = 11.sp, color = CloudBlue, fontWeight = FontWeight.Bold)
                     } }
-                    Text(status, fontWeight = FontWeight.Bold)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (printed.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            SourceTag(Source.ON_DEVICE); Text("“$printed”", fontSize = 13.sp)
+                        }
+                        Button(enabled = !sending, onClick = {
+                            val c = crop() ?: return@Button
+                            sending = true; status = ""; result = null
+                            scope.launch {
+                                runCatching { vm.identify(item.key, c, printed) }
+                                    .onSuccess { result = it }
+                                    .onFailure { status = "Nothing found: ${it.message}" }
+                                sending = false
+                            }
+                        }) { Text(if (sending) "Searching shops…" else "Find it") }
+                        if (status.isNotEmpty()) Text(status, fontWeight = FontWeight.Bold)
+                    }
+                }
+                result?.let { r ->
+                    r.candidates.forEach { c ->
+                        OutlinedCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    val name = c.name.ifBlank { item.name }
+                                    if (c.url.isNotEmpty()) Text(name, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).clickable { uri.openUri(c.url) }, textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline)
+                                    else Text(name, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                    Text(usd(c.usd), fontWeight = FontWeight.Bold)
+                                }
+                                if (c.why.isNotEmpty()) Text(c.why, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { vm.choose(item.key, c, "exact", r); onClose() }) { Text("This one") }
+                                    OutlinedButton(onClick = { vm.choose(item.key, c, "close", r); onClose() }) { Text("Close enough") }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         },
-        confirmButton = {
-            Button(enabled = !sending, onClick = {
-                val c = crop() ?: return@Button
-                sending = true; status = "Searching…"
-                scope.launch {
-                    runCatching { vm.price(item.key, c) }
-                        .onSuccess { val p = vm.items.first { it.key == item.key }.price!!; status = "${listOf(p.make, p.model).filter(String::isNotBlank).joinToString(" ")} ${usd(p.usd)}" }
-                        .onFailure { status = "Not priced: ${it.message}" }
-                    sending = false
-                }
-            }) { Text("Send this crop") }
-        },
+        confirmButton = { if (result != null) TextButton(onClick = onClose) { Text("None of these") } },
         dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
     )
 }

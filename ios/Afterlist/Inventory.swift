@@ -25,7 +25,36 @@ struct Price: Codable, Sendable {
     var sources: [Link]
     var source: Source
     var bytesSent: Int
+    /// The owner's verdict on the cloud's candidate.
+    var match: Match? = nil
+    var url: String? = nil
+    var why: String? = nil
     struct Link: Codable, Sendable, Hashable { var title: String; var uri: String }
+    enum Match: String, Codable, Sendable { case exact, close }
+}
+
+/// One product the cloud thinks the crop shows. Same JSON as the web app.
+struct Candidate: Codable, Sendable, Hashable, Identifiable {
+    var make: String
+    var model: String
+    var usd: Double
+    var url: String
+    var why: String
+    var id: String { "\(make)|\(model)|\(url)" }
+    var name: String { [make, model].filter { !$0.isEmpty }.joined(separator: " ") }
+}
+
+/// The model replies with JSON somewhere in its text (search grounding rules out a response schema).
+func parseCandidates(_ text: String) -> [Candidate] {
+    guard let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}"), a < b,
+          let obj = try? JSONSerialization.jsonObject(with: Data(text[a...b].utf8)) as? [String: Any],
+          let list = obj["candidates"] as? [[String: Any]] else { return [] }
+    return list.compactMap { c -> Candidate? in
+        guard let usd = (c["usd"] as? NSNumber)?.doubleValue, usd > 0 else { return nil }
+        let url = c["url"] as? String ?? ""
+        func str(_ k: String) -> String { (c[k] as? String ?? "").trimmingCharacters(in: .whitespaces) }
+        return Candidate(make: str("make"), model: str("model"), usd: usd.rounded(), url: url.hasPrefix("http://") || url.hasPrefix("https://") ? url : "", why: str("why"))
+    }.prefix(3).map { $0 }
 }
 
 struct Item: Codable, Identifiable, Sendable {
@@ -92,13 +121,13 @@ func policy(_ items: [Item], limit: Double, californiaTotalLoss: Bool) -> Policy
 func csv(_ items: [Item], photos: [Photo]) -> String {
     let names = Dictionary(uniqueKeysWithValues: photos.map { ($0.id, $0.name) })
     func cell(_ s: String) -> String { s.contains(where: { ",\"\n".contains($0) }) ? "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\"" : s }
-    var rows = [["Room", "Item", "Make / model", "Quantity", "Unit replacement price (USD)", "Line total (USD)", "Price source", "Proof (photos)", "Found on"]]
+    var rows = [["Room", "Item", "Make / model", "Match", "Quantity", "Unit replacement price (USD)", "Line total (USD)", "Price source", "Proof (photos)", "Found on"]]
     for it in items where it.decision == .keep {
         let mm = it.price.map { [$0.make, $0.model].filter { !$0.isEmpty }.joined(separator: " ") } ?? ""
         rows.append([
-            it.room.rawValue, it.name, mm, String(it.count),
+            it.room.rawValue, it.name, mm, it.price?.match == .exact ? "Exact" : it.price != nil ? "Comparable" : "", String(it.count),
             it.unitPrice.map { String(format: "%.2f", $0) } ?? "", it.lineTotal > 0 ? String(format: "%.2f", it.lineTotal) : "",
-            it.manualUsd != nil ? "Entered by owner" : (it.price?.sources.first?.uri ?? ""),
+            it.manualUsd != nil ? "Entered by owner" : (it.price?.url ?? it.price?.sources.first?.uri ?? ""),
             it.origin == .spoken ? "Owner statement" : it.photoIds.compactMap { names[$0] }.joined(separator: "; "),
             it.devices.joined(separator: "; "),
         ])

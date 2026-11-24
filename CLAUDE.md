@@ -4,7 +4,7 @@ For / Job / Done: a household after a fire, flood or burglary with no inventory 
 Sponsor mechanism (critical path): Firebase AI Logic hybrid inference (Web).
 - Photos and video frames: `ONLY_ON_DEVICE`, image input, two passes (closed-list kinds → one true/false checklist call). Never a cloud fallback.
 - Spoken/typed line → fields: `PREFER_ON_DEVICE` (only the owner's own words can fall back).
-- Price one item: `ONLY_IN_CLOUD` + Google Search grounding, on an owner-drawn crop only; the crop is shown before it is sent.
+- Identify one item: printed text read `ONLY_ON_DEVICE` from the owner-drawn crop, then `ONLY_IN_CLOUD` + Google Search + URL context on that crop and text only (both shown before sending) → up to 3 candidates; the owner marks one Exact or Comparable. Same prompt and JSON on web, iOS and Android.
 - `response.inferenceSource` shown on every result; the ledger counts bytes that left the device.
 In scope (v1): add photos/videos → on-device scan → review/merge → speak or type items → price → claim maths → CSV export; IndexedDB persistence.
 Not building: iOS, receipts/documents, background scan, automatic face blur, valuations/legal advice, accounts, PDF export.
@@ -13,8 +13,8 @@ Stack: Vite + TypeScript (no framework), firebase JS SDK 13.x (`firebase/ai`, `f
 Run: `npm run dev` (port 5174 via parent `.claude/launch.json`) · Test: `npm test` · Build: `npm run build` · Deploy: not yet (needs Daniel's yes).
 
 Repo map:
-- `src/firebase.ts`: app, App Check, the scan/check/line/price models, device-model state.
-- `src/inventory.ts`: merge, policy maths, CSV (pure, unit-tested in `inventory.test.ts`).
+- `src/firebase.ts`: app, App Check, the scan/line/label/identify models, device-model state.
+- `src/inventory.ts`: merge, policy maths, CSV, candidate parsing (pure, unit-tested in `inventory.test.ts`).
 - `src/vocab.ts`: closed room and item vocabularies.
 - `src/media.ts`: photos/video frames/crops → small JPEGs in memory.
 - `src/store.ts`: IndexedDB persistence.

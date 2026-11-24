@@ -83,7 +83,7 @@
     <dialog id="price" aria-labelledby="price-title">
       <form method="dialog" class="price">
         <div class="section-bar">
-          <h2 id="price-title">Price</h2>
+          <h2 id="price-title">Find the model</h2>
           <button value="cancel" aria-label="Close">Close</button>
         </div>
         <div class="crop-stage" id="crop-stage">
@@ -96,11 +96,13 @@
             <figcaption>Only this leaves your device</figcaption>
           </figure>
           <div class="crop-actions">
-            <button type="button" id="crop-send" class="primary">Send this crop</button>
+            <p id="printed" class="printed" hidden></p>
+            <button type="button" id="crop-send" class="primary">Find it</button>
             <p id="price-result" role="status"></p>
-            <div id="price-search"></div>
           </div>
         </div>
+        <ol id="candidates" class="candidates" aria-label="Possible matches"></ol>
+        <div id="price-search"></div>
       </form>
     </dialog>
 

@@ -1,7 +1,7 @@
 import '@fontsource/atkinson-hyperlegible-next/400.css';
 import '@fontsource/atkinson-hyperlegible-next/700.css';
 import './style.css';
-import { availability, cloudConfigured, initializeDeviceModel, parseLine, priceItem, scanPhoto, type Availability } from './firebase';
+import { availability, cloudConfigured, identifyItem, initializeDeviceModel, parseLine, readLabel, scanPhoto, type Availability, type Candidate, type Identified } from './firebase';
 import { combine, itemKey, lineTotal, mergeItems, parseShared, policy, toCsv, toShared, unitPrice, type Item, type Photo } from './inventory';
 import { cropToJpeg, imageFileToJpeg, videoFrames } from './media';
 import { ROOMS, isKind, type Room } from './vocab';
@@ -217,47 +217,97 @@ $('crop-stage').addEventListener('pointermove', (e) => {
   crop = { x: Math.min(dragFrom.x, p.x), y: Math.min(dragFrom.y, p.y), w: Math.abs(p.x - dragFrom.x), h: Math.abs(p.y - dragFrom.y) };
   showBox();
 });
-$('crop-stage').addEventListener('pointerup', () => { dragFrom = null; });
+$('crop-stage').addEventListener('pointerup', () => { dragFrom = null; readPrinted(); });
+
+// Printed text is read on this device each time the crop settles, so the owner sees it before anything is sent.
+let printed = '';
+let readSeq = 0;
+async function readPrinted() {
+  const seq = ++readSeq;
+  printed = '';
+  $('printed').hidden = true;
+  if (crop.w < 16 || crop.h < 16) return;
+  const text = await readLabel(await cropToJpeg(cropImg.src, crop));
+  if (seq !== readSeq || !text) return;
+  printed = text;
+  $('printed').hidden = false;
+  $('printed').replaceChildren(tag('on_device')!, el('span', {}, ` “${text}”`));
+}
 
 function openPrice(it: Item) {
   const photo = photos.find((p) => it.photoIds.includes(p.id));
   if (!photo) return;
   pricing = it;
-  $('price-title').textContent = `Price: ${it.label ?? it.kind}`;
+  $('price-title').textContent = it.label ?? it.kind;
   $('price-result').textContent = '';
+  $('candidates').replaceChildren();
   $('price-search').replaceChildren();
+  $('printed').hidden = true;
+  printed = '';
   cropImg.onload = () => {
     // Default crop: the middle half of the photo, so nothing is sent until the owner sees it.
     crop = { x: cropImg.naturalWidth * 0.25, y: cropImg.naturalHeight * 0.25, w: cropImg.naturalWidth * 0.5, h: cropImg.naturalHeight * 0.5 };
     showBox();
+    readPrinted();
   };
   cropImg.src = photo.url;
   dlg.showModal();
 }
+
+const candidateName = (c: Candidate, fallback: string) => [c.make, c.model].filter(Boolean).join(' ') || fallback;
+
+function choose(it: Item, r: Identified, c: Candidate, match: 'exact' | 'close') {
+  eachCopy(it.key, (i) => {
+    i.price = { make: c.make, model: c.model, usd: c.usd, sources: r.sources, source: r.source, bytesSent: r.bytesSent, match, url: c.url || undefined, why: c.why || undefined };
+    if (i.decision === 'pending') i.decision = 'keep';
+  });
+  announce(`${candidateName(c, it.kind)} at ${usd(c.usd)}`);
+  render();
+  dlg.close();
+}
+
+function showCandidates(it: Item, r: Identified) {
+  const list = r.candidates.map((c) => {
+    const exact = el('button', { type: 'button', className: 'primary' }, 'This one');
+    const close = el('button', { type: 'button' }, 'Close enough');
+    exact.addEventListener('click', () => choose(it, r, c, 'exact'));
+    close.addEventListener('click', () => choose(it, r, c, 'close'));
+    return el('li', { className: 'candidate' },
+      el('div', { className: 'candidate-head' },
+        c.url ? el('a', { href: c.url, target: '_blank', rel: 'noopener noreferrer' }, candidateName(c, it.kind)) : el('strong', {}, candidateName(c, it.kind)),
+        el('span', { className: 'candidate-usd' }, usd(c.usd))),
+      c.why ? el('p', { className: 'candidate-why' }, c.why) : null,
+      el('div', { className: 'candidate-actions' }, exact, close));
+  });
+  const none = el('button', { type: 'button', className: 'quiet' }, 'None of these');
+  none.addEventListener('click', () => dlg.close());
+  $('candidates').replaceChildren(...list, el('li', { className: 'candidate-none' }, none));
+  $('candidates').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+  if (r.searchHtml) {
+    // Google Search suggestions must be shown with grounded results; isolate their markup.
+    const host = el('div');
+    host.attachShadow({ mode: 'open' }).innerHTML = r.searchHtml;
+    $('price-search').replaceChildren(host);
+  }
+}
+
 $('crop-send').addEventListener('click', async () => {
   if (!pricing || crop.w < 16 || crop.h < 16) return;
   const btn = $('crop-send');
+  if (btn.getAttribute('aria-disabled') === 'true') return;
   btn.setAttribute('aria-disabled', 'true');
-  $('price-result').textContent = 'Searching…';
+  $('price-result').textContent = 'Searching shops…';
+  $('candidates').replaceChildren();
   try {
     const b64 = await cropToJpeg(cropImg.src, crop);
     const it = pricing;
-    const r = await priceItem(b64, it.kind, it.label);
-    sent.push({ what: `Crop of ${it.label ?? it.kind}`, bytes: r.bytesSent });
-    eachCopy(it.key, (i) => {
-      i.price = { make: r.make, model: r.model, usd: r.usd, sources: r.sources, source: r.source, bytesSent: r.bytesSent };
-      if (i.decision === 'pending') i.decision = 'keep';
-    });
-    $('price-result').textContent = `${[r.make, r.model].filter(Boolean).join(' ') || it.kind}: ${usd(r.usd)}`;
-    if (r.searchHtml) {
-      // Google Search suggestions must be shown with grounded results; isolate their markup.
-      const host = el('div');
-      host.attachShadow({ mode: 'open' }).innerHTML = r.searchHtml;
-      $('price-search').replaceChildren(host);
-    }
+    const r = await identifyItem(b64, it.kind, it.label, printed);
+    sent.push({ what: `Crop of ${it.label ?? it.kind}${printed ? ' + printed text' : ''}`, bytes: r.bytesSent });
+    $('price-result').textContent = '';
+    showCandidates(it, r);
     render();
   } catch (e) {
-    $('price-result').textContent = `Not priced: ${(e as Error).message}`;
+    $('price-result').textContent = `Nothing found: ${(e as Error).message}`;
   } finally {
     btn.removeAttribute('aria-disabled');
   }
@@ -338,16 +388,22 @@ function itemRow(it: Item) {
 
   const priceCell = el('div', { className: 'price-cell' });
   if (it.price) {
-    priceCell.append(tag(it.price.source)!, el('span', {}, ` ${[it.price.make, it.price.model].filter(Boolean).join(' ')} ${usd(it.price.usd)}`));
-    const src = it.price.sources[0];
-    if (src) priceCell.append(el('a', { href: src.uri, target: '_blank', rel: 'noopener noreferrer' }, src.title));
+    const p = it.price;
+    const label = [p.make, p.model].filter(Boolean).join(' ') || name;
+    const href = p.url || p.sources[0]?.uri;
+    priceCell.append(tag(p.source)!);
+    if (p.match) priceCell.append(el('span', { className: `match ${p.match}` }, p.match === 'exact' ? 'Exact' : 'Comparable'));
+    priceCell.append(
+      href ? el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label) : el('span', {}, label),
+      el('span', { className: 'muted' }, usd(p.usd)),
+    );
   }
   const manual = el('input', { inputMode: 'numeric', value: it.manualUsd?.toString() ?? '', placeholder: '$' });
   manual.setAttribute('aria-label', `Your price for ${name}`);
   manual.addEventListener('change', () => { const v = Number(manual.value.replace(/[^0-9.]/g, '')); eachCopy(it.key, (i) => (i.manualUsd = manual.value && v > 0 ? v : undefined)); render(); });
   priceCell.append(manual);
   if (it.photoIds.some((id) => base64ById.has(id)) && cloudConfigured) {
-    const b = el('button', { type: 'button' }, it.price ? 'Re-price' : 'Price');
+    const b = el('button', { type: 'button' }, it.price ? 'Change' : 'Find model');
     b.addEventListener('click', () => openPrice(it));
     priceCell.append(b);
   }

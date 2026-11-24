@@ -21,7 +21,27 @@ data class Photo(
 )
 
 data class Link(val title: String, val uri: String)
-data class Price(val make: String, val model: String, val usd: Double, val sources: List<Link>, val source: Source, val bytesSent: Int)
+/** [match] is the owner's verdict on the cloud's candidate: "exact" or "close". */
+data class Price(val make: String, val model: String, val usd: Double, val sources: List<Link>, val source: Source, val bytesSent: Int, val match: String? = null, val url: String? = null, val why: String? = null)
+
+/** One product the cloud thinks the crop shows. Same JSON as the web and iOS apps. */
+data class Candidate(val make: String, val model: String, val usd: Double, val url: String, val why: String) {
+    val name get() = listOf(make, model).filter(String::isNotBlank).joinToString(" ")
+}
+
+/** The model replies with JSON somewhere in its text (search grounding rules out a response schema). */
+fun parseCandidates(text: String): List<Candidate> {
+    val a = text.indexOf('{'); val b = text.lastIndexOf('}')
+    if (a < 0 || b < a) return emptyList()
+    val list = runCatching { org.json.JSONObject(text.substring(a, b + 1)).optJSONArray("candidates") }.getOrNull() ?: return emptyList()
+    return (0 until list.length()).mapNotNull { i ->
+        val c = list.optJSONObject(i) ?: return@mapNotNull null
+        val usd = c.optDouble("usd", 0.0)
+        if (usd.isNaN() || usd <= 0) return@mapNotNull null
+        val url = c.optString("url")
+        Candidate(c.optString("make").trim(), c.optString("model").trim(), Math.round(usd).toDouble(), if (url.startsWith("http://") || url.startsWith("https://")) url else "", c.optString("why").trim())
+    }.take(3)
+}
 
 data class Item(
     val key: String,
@@ -79,12 +99,13 @@ fun policy(items: List<Item>, limit: Double, californiaTotalLoss: Boolean): Poli
 fun toCsv(items: List<Item>, photos: List<Photo>): String {
     val names = photos.associate { it.id to it.name }
     fun cell(s: String) = if (s.any { it == ',' || it == '"' || it == '\n' }) "\"${s.replace("\"", "\"\"")}\"" else s
-    val rows = mutableListOf(listOf("Room", "Item", "Make / model", "Quantity", "Unit replacement price (USD)", "Line total (USD)", "Price source", "Proof (photos)", "Found on"))
+    val rows = mutableListOf(listOf("Room", "Item", "Make / model", "Match", "Quantity", "Unit replacement price (USD)", "Line total (USD)", "Price source", "Proof (photos)", "Found on"))
     for (it in items.filter { it.decision == "keep" }) {
         rows += listOf(
             it.room, it.name, it.price?.let { listOf(it.make, it.model).filter(String::isNotBlank).joinToString(" ") } ?: "",
+            when { it.price?.match == "exact" -> "Exact"; it.price != null -> "Comparable"; else -> "" },
             it.count.toString(), it.unitPrice?.let { "%.2f".format(it) } ?: "", if (it.lineTotal > 0) "%.2f".format(it.lineTotal) else "",
-            if (it.manualUsd != null) "Entered by owner" else it.price?.sources?.firstOrNull()?.uri ?: "",
+            if (it.manualUsd != null) "Entered by owner" else it.price?.url ?: it.price?.sources?.firstOrNull()?.uri ?: "",
             if (it.origin == "spoken") "Owner statement" else it.photoIds.mapNotNull { names[it] }.joinToString("; "),
             it.devices.joinToString("; "),
         )

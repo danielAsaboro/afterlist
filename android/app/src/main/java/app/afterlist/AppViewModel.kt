@@ -138,10 +138,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         save()
     }
 
-    suspend fun price(key: String, crop: Bitmap) {
+    suspend fun identify(key: String, crop: Bitmap, printed: String): Ai.Identified {
         val it = items.first { it.key == key }
-        val p = Ai.price(crop, it.kind, it.label)
-        sent = sent + Sent("Crop of ${it.name}", p.bytesSent)
+        val r = Ai.identify(crop, it.kind, it.label, printed)
+        sent = sent + Sent("Crop of ${it.name}" + if (printed.isNotEmpty()) " + printed text" else "", r.bytesSent)
+        save()
+        return r
+    }
+
+    /** The owner picked a candidate: "exact" or "close". */
+    fun choose(key: String, c: Candidate, match: String, r: Ai.Identified) {
+        val p = Price(c.make, c.model, c.usd, r.sources, Source.IN_CLOUD, r.bytesSent, match, c.url.ifBlank { null }, c.why.ifBlank { null })
         update(key) { i -> i.copy(price = p, decision = if (i.decision == "pending") "keep" else i.decision) }
     }
 

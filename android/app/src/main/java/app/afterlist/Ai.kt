@@ -27,7 +27,8 @@ import java.io.ByteArrayOutputStream
  * Firebase AI Logic on Android.
  * - Photo scan and checklist: ONLY_ON_DEVICE (Gemini Nano through AICore). Never a cloud fallback.
  * - Spoken/typed line: PREFER_ON_DEVICE. Only the owner's own words can fall back.
- * - Price one item: ONLY_IN_CLOUD with Google Search grounding, on an owner-drawn crop.
+ * - Identify one item: printed text read on-device (ML Kit), then ONLY_IN_CLOUD with Google Search and URL context
+ *   on an owner-drawn crop. The cloud returns up to three products; the owner says which one it is.
  */
 @OptIn(PublicPreviewAPI::class)
 object Ai {
@@ -125,30 +126,43 @@ object Ai {
         )
     }
 
-    private val priceModel by lazy {
+    private val identifyModel by lazy {
         ai.generativeModel(
             modelName = BuildConfig.CLOUD_MODEL,
-            tools = listOf(Tool.googleSearch()),
+            tools = listOf(Tool.googleSearch(), Tool.urlContext()),
             onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_IN_CLOUD),
         )
     }
 
-    suspend fun price(crop: Bitmap, kind: String, label: String?): Price {
+    class Identified(val candidates: List<Candidate>, val sources: List<Link>, val bytesSent: Int)
+
+    fun identifyPrompt(kind: String, label: String?, printed: String) = """This cropped photo shows one household item (${label ?: kind}) that was lost in a fire, flood or burglary. The owner must list it on a home insurance contents claim.
+${if (printed.isNotEmpty()) "Text printed on the item: \"$printed\". Treat it as the strongest evidence.\n" else ""}Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match.
+Reply with only this JSON, no prose:
+{"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
+Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words. If you cannot find the exact product, give the closest comparable new products."""
+
+    /** Only the owner-approved crop and the text read from it on this phone are sent. */
+    suspend fun identify(crop: Bitmap, kind: String, label: String?, printed: String): Identified {
         check(cloudConfigured) { "Cloud is not configured on this build" }
-        val r = priceModel.generateContent(content {
+        val r = identifyModel.generateContent(content {
             image(crop)
-            text("""This cropped photo shows one household item (${label ?: kind}) that was lost and must be listed on a home insurance contents claim.
-Identify its make and model if you can tell, otherwise describe it in a few words. Then search for what it costs to buy a comparable new one today in the United States.
-Reply with only this JSON, no prose: {"make": string, "model": string, "usd": number}
-Use "" for make or model you cannot tell. usd is one typical new replacement price in US dollars.""")
+            text(identifyPrompt(kind, label, printed))
         })
-        val text = r.text ?: ""
-        val o = JSONObject(text.substring(text.indexOf('{').coerceAtLeast(0), text.lastIndexOf('}') + 1))
-        val usd = o.optDouble("usd", 0.0)
-        check(usd > 0) { "No price found" }
+        val candidates = parseCandidates(r.text ?: "")
+        check(candidates.isNotEmpty()) { "No match found" }
         val links = r.candidates.firstOrNull()?.groundingMetadata?.groundingChunks.orEmpty()
             .mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
         val bytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 85, it) }.size()
-        return Price(o.optString("make"), o.optString("model"), Math.round(usd).toDouble(), links, Source.IN_CLOUD, bytes)
+        return Identified(candidates, links, bytes + printed.toByteArray().size)
+    }
+
+    /** Printed text on the item (brand, model, a label), read with ML Kit on this phone. "" when none. */
+    suspend fun readLabel(crop: Bitmap): String = kotlinx.coroutines.suspendCancellableCoroutine { k ->
+        val rec = com.google.mlkit.vision.text.TextRecognition.getClient(com.google.mlkit.vision.text.latin.TextRecognizerOptions.DEFAULT_OPTIONS)
+        rec.process(com.google.mlkit.vision.common.InputImage.fromBitmap(crop, 0))
+            .addOnSuccessListener { t -> k.resumeWith(Result.success(t.textBlocks.flatMap { it.lines }.filter { (it.confidence) >= 0.5f }.joinToString(" ") { it.text }.take(80).trim { c -> c.isWhitespace() || c in "\"'“”‘’" }.let { t -> if (t.count(Char::isLetterOrDigit) >= 2) t else "" })) }
+            .addOnFailureListener { k.resumeWith(Result.success("")) }
+            .addOnCompleteListener { rec.close() }
     }
 }

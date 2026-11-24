@@ -21,27 +21,36 @@ enum Cloud {
         configured = true
     }
 
-    static func price(crop: UIImage, kind: String, label: String?) async throws -> Price {
+    struct Identified: Sendable {
+        var candidates: [Candidate]
+        var sources: [Price.Link]
+        var bytesSent: Int
+    }
+
+    static func identifyPrompt(kind: String, label: String?, printed: String) -> String {
+        """
+        This cropped photo shows one household item (\(label ?? kind)) that was lost in a fire, flood or burglary. The owner must list it on a home insurance contents claim.
+        \(printed.isEmpty ? "" : "Text printed on the item: \"\(printed)\". Treat it as the strongest evidence.\n")Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match.
+        Reply with only this JSON, no prose:
+        {"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
+        Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words. If you cannot find the exact product, give the closest comparable new products.
+        """
+    }
+
+    /// Only the owner-approved crop and the text read from it on this iPhone are sent.
+    static func identify(crop: UIImage, kind: String, label: String?, printed: String) async throws -> Identified {
         guard configured else { throw CloudError.notConfigured }
         let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
-        let gm = ai.generativeModel(modelName: model, tools: [.googleSearch()])
-        let prompt = """
-        This cropped photo shows one household item (\(label ?? kind)) that was lost and must be listed on a home insurance contents claim.
-        Identify its make and model if you can tell, otherwise describe it in a few words. Then search for what it costs to buy a comparable new one today in the United States.
-        Reply with only this JSON, no prose: {"make": string, "model": string, "usd": number}
-        Use "" for make or model you cannot tell. usd is one typical new replacement price in US dollars.
-        """
+        let gm = ai.generativeModel(modelName: model, tools: [.googleSearch(), .urlContext()])
         let jpeg = crop.jpegData(compressionQuality: 0.85) ?? Data()
-        let r = try await gm.generateContent(crop, prompt)
-        let text = r.text ?? ""
-        guard let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}"),
-              let obj = try JSONSerialization.jsonObject(with: Data(text[a...b].utf8)) as? [String: Any],
-              let usd = (obj["usd"] as? NSNumber)?.doubleValue, usd > 0 else { throw CloudError.noPrice }
+        let r = try await gm.generateContent(crop, identifyPrompt(kind: kind, label: label, printed: printed))
+        let candidates = parseCandidates(r.text ?? "")
+        guard !candidates.isEmpty else { throw CloudError.noMatch }
         let links = (r.candidates.first?.groundingMetadata?.groundingChunks ?? []).compactMap { c -> Price.Link? in
             guard let uri = c.web?.uri else { return nil }
             return Price.Link(title: c.web?.title ?? uri, uri: uri)
         }
-        return Price(make: obj["make"] as? String ?? "", model: obj["model"] as? String ?? "", usd: usd.rounded(), sources: Array(links.prefix(3)), source: .inCloud, bytesSent: jpeg.count)
+        return Identified(candidates: candidates, sources: Array(links.prefix(3)), bytesSent: jpeg.count + printed.utf8.count)
     }
 
     /// Spoken or typed line → fields through Firebase hybrid: Apple's on-device model first, Gemini as fallback.
@@ -57,8 +66,8 @@ enum Cloud {
     }
 
     enum CloudError: LocalizedError {
-        case notConfigured, noPrice
-        var errorDescription: String? { self == .notConfigured ? "Cloud is not configured on this build" : "No price found" }
+        case notConfigured, noMatch
+        var errorDescription: String? { self == .notConfigured ? "Cloud is not configured on this build" : "No match found" }
     }
 }
 
