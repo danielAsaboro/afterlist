@@ -1,17 +1,21 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
 # Afterlist (working name)
 One line: a private claim-list builder that turns a family's surviving photos into the room-by-room contents list their insurer demands, without a photo leaving the device.
 For / Job / Done: a household after a fire, flood or burglary with no inventory / build the itemized list the insurer requires / a room-by-room CSV with photo proof and approved replacement prices.
-Sponsor mechanism (critical path): Firebase AI Logic hybrid inference (Web).
-- Photos and video frames: `ONLY_ON_DEVICE`, image input, two passes (closed-list kinds → one true/false checklist call). Never a cloud fallback.
+Sponsor mechanism (critical path): Firebase AI Logic hybrid inference (Web first; Android and iOS ports mirror it).
+- Photos and video frames: `ONLY_ON_DEVICE`, image input, two passes (closed-list kinds → one count call per photo with a schema built from those kinds; 0 drops a kind). Never a cloud fallback.
 - Spoken/typed line → fields: `PREFER_ON_DEVICE` (only the owner's own words can fall back).
 - Identify one item: printed text read `ONLY_ON_DEVICE` from the owner-drawn crop, then `ONLY_IN_CLOUD` + Google Search + URL context on that crop and text only (both shown before sending) → up to 3 candidates; the owner marks one Exact or Comparable. Same prompt and JSON on web, iOS and Android.
 - Same object across photos (on device, no model call): detector boxes + an embedding per box (MediaPipe EfficientDet-Lite0 + MobileNet-V3 on web and Android, Vision saliency + feature prints on iOS), grouped per room and kind, never two boxes from one photo; close calls become a "Same one?" question.
 - `response.inferenceSource` shown on every result; the ledger counts bytes that left the device.
 In scope (v1): add photos/videos → on-device scan → review/merge → speak or type items → price → claim maths → CSV export; IndexedDB persistence.
-Not building: iOS, receipts/documents, background scan, automatic face blur, valuations/legal advice, accounts, PDF export.
+Not building: receipts/documents, background scan, automatic face blur, valuations/legal advice, accounts, PDF export.
 
 Stack: Vite + TypeScript (no framework), firebase JS SDK 13.x (`firebase/ai`, `firebase/app-check`), vitest.
-Run: `npm run dev` (copies the MediaPipe runtime into `public/mediapipe` first) (port 5174 via parent `.claude/launch.json`) · Test: `npm test` · Build: `npm run build` · Deploy: not yet (needs Daniel's yes).
+Run: `npm run dev` (copies the MediaPipe runtime into `public/mediapipe` first) (port 5174 via parent `.claude/launch.json`) · Test: `npm test` (one file: `npx vitest run src/group.test.ts`; one case: add `-t '<name>'`) · Typecheck + build: `npm run build` (`tsc && vite build`; there is no linter) · Deploy: not yet (needs Daniel's yes).
 
 Repo map:
 - `src/firebase.ts`: app, App Check, the scan/line/label/identify models, device-model state.
@@ -21,6 +25,10 @@ Repo map:
 - `src/media.ts`: photos/video frames/crops → small JPEGs in memory.
 - `src/store.ts`: IndexedDB persistence.
 - `src/main.ts`: UI.
+- `android/` (Kotlin, `app.afterlist`): `Ai.kt` models, `Objects.kt`/`Group.kt` grouping, `Inventory.kt`; unit test `./gradlew :app:testDebugUnitTest`. Cloud config in `android/local.properties`.
+- `ios/` (Swift, XcodeGen `project.yml` → `xcodegen generate`): `Scanner.swift` (Apple Foundation Models for photos), `Cloud.swift`, `Group.swift`, `Inventory.swift`. Cloud config via `GoogleService-Info.plist`.
+- Ports keep the web's vocab, prompts, JSON schemas and grouping rules; change one platform, check the other two.
+- `experiments/eval/`: eval harness (own Vite config, port 5175) that runs the real scan + grouping in Chrome and scores against a hand inventory; see its README. Photos/labels live in `$EVAL_DATA` (default `../hackathon/eval-data`), never in the repo. Other `experiments/*` is gitignored.
 
 Invariants (never):
 - never send a whole photo or frame to the cloud, never fall back to cloud for a scan; only an owner-approved crop leaves;

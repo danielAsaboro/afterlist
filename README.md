@@ -50,14 +50,14 @@ npm test
 ```
 Chrome 139+ on desktop with the on-device model available (`chrome://on-device-internals`). Image input may need `chrome://flags/#prompt-api-for-gemini-nano-multimodal-input`.
 
-Cloud (optional): copy `.env.example` to `.env.local` and fill in the Firebase web config and reCAPTCHA Enterprise site key.
+Cloud (optional): copy `.env.example` to `.env.local` and fill in the Firebase web config and reCAPTCHA Enterprise site key. Full walkthrough (project, AI Logic, App Check, Gemini Nano in Chrome): [firebase_setup.md](firebase_setup.md).
 
 ### Android
 ```bash
 cd android
 ./gradlew :app:installDebug
 ```
-Cloud (optional): add `firebase.apiKey`, `firebase.appId`, `firebase.projectId` to `android/local.properties`.
+Cloud (optional): add `firebase.apiKey`, `firebase.appId`, `firebase.projectId` to `android/local.properties` ([setup, Part F](firebase_setup.md#part-f-android-optional)).
 
 ### iOS
 ```bash
@@ -65,7 +65,7 @@ cd ios
 xcodegen generate
 open Afterlist.xcodeproj
 ```
-Requires Xcode 27 and iOS 27 with Apple Intelligence. Cloud (optional): add your `GoogleService-Info.plist` to `ios/Afterlist/`.
+Requires Xcode 27 and iOS 27 with Apple Intelligence. Cloud (optional): add your `GoogleService-Info.plist` to `ios/Afterlist/` ([setup, Part G](firebase_setup.md#part-g-ios-optional)).
 
 ## Privacy
 
