@@ -404,3 +404,8 @@ dialog.sheet { width: min(520px, 94vw); }
 .prices-words li { font-weight: 700; overflow-wrap: anywhere; }
 .prices-words li.room { font-weight: 400; color: var(--ink-2); font-size: 0.8rem; margin-top: var(--s2); }
 .prices-words li.room:first-child { margin-top: 0; }
+.letter-text { white-space: pre-wrap; font: inherit; line-height: 1.5; margin: 0; max-height: 50vh; overflow: auto; padding: var(--s3) var(--s4); border-radius: 16px; background: var(--soft); }
+.letter-text:empty { display: none; }
+.how-matched { list-style: none; font-size: 0.85rem; color: var(--ink-2); }
+.how-matched summary { cursor: pointer; font-weight: 700; color: var(--ink); }
+.how-matched p { margin: var(--s2) 0 0; white-space: pre-wrap; }

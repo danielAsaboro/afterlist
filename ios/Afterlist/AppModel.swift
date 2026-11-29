@@ -17,7 +17,8 @@ struct Movie: Transferable {
     }
 }
 
-struct SentEntry: Codable, Identifiable, Sendable { var id = UUID(); var what: String; var bytes: Int }
+/// One cloud call: what went, its bytes, and the tokens the cloud reported for it.
+struct SentEntry: Codable, Identifiable, Sendable { var id = UUID(); var what: String; var bytes: Int; var tokens: Int? = nil }
 /// Bytes handed to one of the household's own devices over the same Wi-Fi link: never through a server.
 struct HandedEntry: Codable, Identifiable, Sendable { var id = UUID(); var to: String; var bytes: Int }
 
@@ -45,7 +46,12 @@ final class AppModel {
     private let consent = CloudConsent()
     /// Photos the consent question is open for; empty when it isn't showing.
     var askingCloud: [String] = []
-    var cloudOffer: Bool { noDeviceModel && Cloud.configured }
+    var cloudOffer: Bool { noDeviceModel && Cloud.configured && config.cloudScan }
+    /// Remote Config settings; the defaults hold until (and unless) a fetch arrives.
+    var config = Config.defaults
+    /// Every model call, by where it ran.
+    var runs = Runs()
+    private func ran(_ s: Source) { runs.add(s); save() }
     /// Photos still waiting that the owner hasn't said yes to; with no model they wait until asked again.
     var unasked: [String] { photos.filter { $0.status == .waiting && !consent.has($0.id) }.map(\.id) }
     func hasCloudYes(_ id: String) -> Bool { consent.has(id) }
@@ -68,6 +74,12 @@ final class AppModel {
 
     init() { restore(); refreshModel() }
 
+    /// Remote Config, after Firebase is configured. Never blocks the UI: the defaults are already in use.
+    func loadConfig() async {
+        config = await Cloud.loadConfig()
+        refreshModel()
+    }
+
     // MARK: on-device model
     func refreshModel() {
         switch Scanner.availability {
@@ -83,7 +95,7 @@ final class AppModel {
         // so the cloud consent flow can be tried. Release builds always use the real availability.
         if ProcessInfo.processInfo.arguments.contains("-forceNoDeviceModel") { noDeviceModel = true; deviceReady = false; modelState = "This iPhone can’t run the on-device model" }
         #endif
-        if noDeviceModel && Cloud.configured { modelState = "This iPhone can’t run the on-device model: photos are read in the cloud only if you say yes" }
+        if cloudOffer { modelState = "This iPhone can’t run the on-device model: photos are read in the cloud only if you say yes" }
         pump()
     }
 
@@ -157,12 +169,12 @@ final class AppModel {
                 do {
                     // Every cloud byte is counted as it is sent, on one ledger line per photo.
                     var line: UUID?
-                    let onSend: @MainActor (Int) -> Void = { [weak self] n in
+                    let onSend: @MainActor (Int, Int) -> Void = { [weak self] n, t in
                         guard let self else { return }
-                        if line == nil { let e = SentEntry(what: "Photo “\(name)”, smaller copy, to scan", bytes: 0); line = e.id; self.sent.append(e) }
-                        if let k = self.sent.firstIndex(where: { $0.id == line }) { self.sent[k].bytes += n }
+                        if line == nil { let e = SentEntry(what: "Photo “\(name)”, smaller copy, to scan", bytes: 0, tokens: 0); line = e.id; self.sent.append(e) }
+                        if let k = self.sent.firstIndex(where: { $0.id == line }) { self.sent[k].bytes += n; self.sent[k].tokens = (self.sent[k].tokens ?? 0) + t }
                     }
-                    let r = try await scanGated(id, ScanImage(cg: cg, jpeg: jpeg), deviceReady: deviceReady, noDeviceModel: noDeviceModel, consent: consent, device: Scanner.device, cloud: Cloud.scanner(onSend: onSend))
+                    let r = try await scanGated(id, ScanImage(cg: cg, jpeg: jpeg), deviceReady: deviceReady, noDeviceModel: noDeviceModel, consent: consent, device: Counted(inner: Scanner.device, heard: ran), cloud: Counted(inner: Cloud.scanner(onSend: onSend), heard: ran))
                     guard let j = photos.firstIndex(where: { $0.id == id }) else { continue }
                     photos[j].status = .done; photos[j].ms = r.ms; photos[j].source = r.source; photos[j].found = r.found
                     if !photos[j].roomSetByUser { photos[j].room = r.room }
@@ -187,6 +199,7 @@ final class AppModel {
     // MARK: items
     func addSpoken(_ line: String) async throws {
         let (r, source) = try await Cloud.parse(line)
+        ran(source)
         if source == .inCloud { sent.append(SentEntry(what: "Your words: “\(line)”", bytes: line.utf8.count)) }
         let key = itemKey(r.room, r.kind.rawValue, r.name)
         items.removeAll { $0.key == key }
@@ -203,10 +216,17 @@ final class AppModel {
 
     func identify(_ key: String, crop: UIImage, printed: String) async throws -> Cloud.Identified {
         guard let it = view.first(where: { $0.key == key }) else { throw Cloud.CloudError.noMatch }
-        return try await Cloud.identify(crop: crop, kind: it.kind, label: it.label, printed: printed) { [weak self] n in
-            self?.sent.append(SentEntry(what: "Crop of \(it.name)\(printed.isEmpty ? "" : " + printed text")", bytes: n))
+        let r = try await Cloud.identify(crop: crop, kind: it.kind, label: it.label, printed: printed) { [weak self] n, t in
+            self?.sent.append(SentEntry(what: "Crop of \(it.name)\(printed.isEmpty ? "" : " + printed text")", bytes: n, tokens: t))
             self?.save()
         }
+        ran(r.source)
+        return r
+    }
+
+    /// Printed text on the crop, read by Apple's on-device text recogniser. Not a model call, so not an AI run (as on Android).
+    func readLabel(_ crop: UIImage) async -> String {
+        await LabelReader.read(crop) ?? ""
     }
 
     /// The owner picked a candidate: this exact product, or a comparable one.
@@ -221,10 +241,12 @@ final class AppModel {
 
     /// Only the words shown in the sheet are sent; they are counted on the ledger once the reply comes back.
     func searchShops(_ words: String) async throws -> Cloud.Identified {
-        try await Cloud.searchShops(words: words) { [weak self] n in
-            self?.sent.append(SentEntry(what: "Your words, to search shops: “\(words)”", bytes: n))
+        let r = try await Cloud.searchShops(words: words) { [weak self] n, t in
+            self?.sent.append(SentEntry(what: "Your words, to search shops: “\(words)”", bytes: n, tokens: t))
             self?.save()
         }
+        ran(r.source)
+        return r
     }
 
     /// The owner picked a shop's product for an item on the list (`key`), or for a new item from their words (`key` nil).
@@ -260,10 +282,11 @@ final class AppModel {
             for k in keys { update(k) { $0.suggestError = nil } }
             let quoted = b.items.map(Prices.words).joined(separator: "; ")
             do {
-                let r = try await Cloud.suggestPrices(b) { [weak self] n in
-                    self?.sent.append(SentEntry(what: "Item words, to suggest prices: “\(quoted)”", bytes: n))
+                let r = try await Cloud.suggestPrices(b) { [weak self] n, t in
+                    self?.sent.append(SentEntry(what: "Item words, to suggest prices: “\(quoted)”", bytes: n, tokens: t))
                     self?.save()
                 }
+                ran(r.source)
                 let share = r.bytesSent / max(1, b.items.count)
                 for (n, it) in b.items.enumerated() {
                     if let c = r.perItem[n] {
@@ -289,7 +312,23 @@ final class AppModel {
     func editSuggestion(_ key: String) { update(key) { if let s = $0.suggested { $0.price = s.accepted; $0.manualUsd = s.usd; $0.suggested = nil } } }
     func skipSuggestion(_ key: String) { update(key) { $0.suggested = nil } }
 
-    var policyResult: Policy { policy(view, limit: limit, californiaTotalLoss: californiaTotalLoss) }
+    // MARK: cover letter (only the kept list is sent; the owner's details are filled in here)
+    /// The last letter as it came back, placeholders kept. In memory only.
+    var letterText = ""
+    var letterPrompt: String { Letter.prompt(view, listed: policyResult.listed) }
+    func filled(_ text: String) -> String { Letter.fill(text, name: household, insurer: insurer, policy: policyNumber) }
+
+    func writeLetter(_ onText: @escaping @MainActor (String) -> Void) async throws -> Cloud.Written {
+        let r = try await Cloud.writeLetter(letterPrompt, onText: { [weak self] t in onText(self?.filled(t) ?? t) }) { [weak self] n, t in
+            self?.sent.append(SentEntry(what: "Kept list, to write the cover letter", bytes: n, tokens: t))
+            self?.save()
+        }
+        letterText = r.text
+        ran(r.source)
+        return r
+    }
+
+    var policyResult: Policy { policy(view, limit: limit, californiaTotalLoss: californiaTotalLoss, noList: (config.noListShare, config.noListCap)) }
 
     func sharedURL() -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("afterlist-items.json")
@@ -306,8 +345,8 @@ final class AppModel {
     func wipe() {
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("photos"), withIntermediateDirectories: true)
-        photos = []; items = []; sent = []; seq = 0; answers = [:]; consent.clear()
-        shared = []; handed = []; household = ""; insurer = ""; policyNumber = ""
+        photos = []; items = []; sent = []; runs = Runs(); seq = 0; answers = [:]; consent.clear()
+        shared = []; handed = []; letterText = ""; household = ""; insurer = ""; policyNumber = ""
     }
 
     // MARK: same Wi-Fi link
@@ -333,10 +372,11 @@ final class AppModel {
     private struct Saved: Codable {
         var seq: Int; var photos: [Photo]; var items: [Item]; var sent: [SentEntry]; var limit: Double; var ca: Bool; var answers: [String: Bool]?
         var shared: [Item]?; var handed: [HandedEntry]?; var name: String?; var household: String?; var insurer: String?; var policyNumber: String?
+        var runs: Runs?
     }
     func save() {
         let s = Saved(seq: seq, photos: photos.map { var p = $0; if p.status == .scanning { p.status = .waiting }; return p }, items: items, sent: sent, limit: limit, ca: californiaTotalLoss, answers: answers,
-                      shared: shared, handed: handed, name: myName, household: household, insurer: insurer, policyNumber: policyNumber)
+                      shared: shared, handed: handed, name: myName, household: household, insurer: insurer, policyNumber: policyNumber, runs: runs)
         try? JSONEncoder().encode(s).write(to: dir.appendingPathComponent("state.json"))
     }
     private func restore() {
@@ -345,8 +385,18 @@ final class AppModel {
         answers = s.answers ?? [:]
         shared = s.shared ?? []; handed = s.handed ?? []; myName = s.name ?? myName
         household = s.household ?? ""; insurer = s.insurer ?? ""; policyNumber = s.policyNumber ?? ""
+        runs = s.runs ?? Runs()
         remerge(s.items)
     }
+}
+
+/// Hears where each scan pass ran, from the pass's own reported source (never the runner's intent).
+@MainActor private struct Counted: ScanRunner {
+    let inner: ScanRunner
+    let heard: (Source) -> Void
+    var runsOn: Source { inner.runsOn }
+    func list(_ image: ScanImage) async throws -> ListPass { let r = try await inner.list(image); heard(r.source); return r }
+    func count(_ image: ScanImage, kinds: [String]) async throws -> CountPass { let r = try await inner.count(image, kinds: kinds); heard(r.source); return r }
 }
 
 extension UIImage {

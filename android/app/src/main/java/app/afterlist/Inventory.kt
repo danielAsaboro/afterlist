@@ -123,11 +123,14 @@ fun mergeItems(photos: List<Photo>, previous: List<Item>, answers: Map<String, B
 
 data class Policy(val listed: Double, val unpriced: Int, val advance: Double, val unlocks: Double)
 
-/** California SB 495: 60% of the contents limit, up to $350,000, paid without a list after a total loss. */
-fun policy(items: List<Item>, limit: Double, californiaTotalLoss: Boolean): Policy {
+/** California SB 495 pays this share of the contents limit, up to the cap, without a list. Remote Config can update both. */
+data class NoList(val share: Double = 0.6, val cap: Double = 350_000.0)
+
+/** California SB 495: [noList] share of the contents limit, up to its cap, paid without a list after a total loss. */
+fun policy(items: List<Item>, limit: Double, californiaTotalLoss: Boolean, noList: NoList = NoList()): Policy {
     val kept = items.filter { it.decision == "keep" }
     val listed = kept.sumOf { it.lineTotal }
-    val advance = if (californiaTotalLoss) min(0.6 * limit, 350_000.0) else 0.0
+    val advance = if (californiaTotalLoss) min(noList.share * limit, noList.cap) else 0.0
     return Policy(listed, kept.count { it.unitPrice == null }, advance, max(0.0, min(listed, limit) - advance))
 }
 
@@ -155,3 +158,9 @@ fun toShared(items: List<Item>, device: String) = SharedList(
     device = device,
     items = items.filter { it.decision != "reject" }.map { it.copy(suggested = null, suggestError = null, photoIds = it.photoIds.map { id -> "$device:$id" }, devices = it.devices.ifEmpty { listOf(device) }) },
 )
+
+/** A shop page's identity: host without www and path without a trailing slash. */
+fun urlKey(u: String): String = runCatching { java.net.URI(u).let { (it.host ?: return u).removePrefix("www.") + (it.path ?: "").removeSuffix("/") } }.getOrDefault(u)
+
+/** True when URL context actually read this candidate's page. */
+fun pageRead(read: List<String>, url: String) = url.isNotEmpty() && read.any { urlKey(it) == urlKey(url) }

@@ -18,13 +18,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-data class Sent(val what: String, val bytes: Int)
+/** One cloud call: what went, its bytes, and the tokens the cloud reported for it (0 in older saves). */
+data class Sent(val what: String, val bytes: Int, val tokens: Int = 0)
+
+/** Every model call, by where the SDK says it ran. */
+data class Runs(val onDevice: Int = 0, val inCloud: Int = 0) {
+    val all get() = onDevice + inCloud
+}
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     val device = "This phone"
     var photos by mutableStateOf(listOf<Photo>()); private set
     var items by mutableStateOf(listOf<Item>()); private set
     var sent by mutableStateOf(listOf<Sent>()); private set
+    var runs by mutableStateOf(Runs()); private set
     var limit by mutableStateOf(150_000.0)
     var californiaTotalLoss by mutableStateOf(false)
     /** The household and policy the list is for. Kept on this phone only; never exported or sent. */
@@ -41,7 +48,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val consent = CloudConsent()
     /** Photos the consent question is open for; empty when it isn't showing. */
     var askingCloud by mutableStateOf(listOf<String>()); private set
-    val cloudOffer get() = noDeviceModel && Ai.cloudConfigured
+    val cloudOffer get() = noDeviceModel && Ai.cloudConfigured && Ai.config.cloudScan
     /** Photos still waiting that the owner hasn't said yes to; with no model they wait until asked again. */
     fun unasked() = photos.filter { it.status == "waiting" && !consent.has(it.id) }.map { it.id }
     fun hasCloudYes(id: String) = consent.has(id)
@@ -50,6 +57,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var answers = mapOf<String, Boolean>()
     private fun remerge(base: List<Item> = items) { items = mergeItems(photos, base, answers) }
     private var scanning = false
+    private var warmed = false
 
     private val dir = File(app.filesDir, "afterlist").apply { File(this, "photos").mkdirs() }
     private val stateFile = File(dir, "state.json")
@@ -58,12 +66,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         Ai.init(app)
         restore()
+        Ai.onRan = { s -> runs = if (s == Source.ON_DEVICE) runs.copy(onDevice = runs.onDevice + 1) else runs.copy(inCloud = runs.inCloud + 1); save() }
         refreshModel()
+        // Remote Config: settings can change without a release; the defaults hold until (and unless) it arrives.
+        viewModelScope.launch { Ai.loadConfig() }
     }
 
     fun refreshModel() = viewModelScope.launch {
         val s = runCatching { Ai.status() }.getOrNull()
         deviceReady = s == OnDeviceModelStatus.AVAILABLE
+        if (deviceReady && !warmed) { warmed = true; launch { runCatching { Ai.warmUp() } } }
         canDownload = s == OnDeviceModelStatus.DOWNLOADABLE
         noDeviceModel = s != OnDeviceModelStatus.AVAILABLE && s != OnDeviceModelStatus.DOWNLOADABLE && s != OnDeviceModelStatus.DOWNLOADING
         modelState = when (s) {
@@ -143,9 +155,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val jpeg = withContext(Dispatchers.IO) { imageFile(p.id).readBytes() }
                         // Every cloud byte is counted as it is sent, on one ledger line per photo.
                         var line = -1
-                        val onSend = { n: Int ->
+                        val onSend = { n: Int, t: Int ->
                             if (line < 0) { line = sent.size; sent = sent + Sent("Photo “${p.name}”, smaller copy, to scan", 0) }
-                            sent = sent.mapIndexed { i, s -> if (i == line) s.copy(bytes = s.bytes + n) else s }
+                            sent = sent.mapIndexed { i, s -> if (i == line) s.copy(bytes = s.bytes + n, tokens = s.tokens + t) else s }
                         }
                         val r = scanGated(p.id, Ai.ScanImage(bmp ?: error("Can’t read image"), jpeg), deviceReady, noDeviceModel, consent, Ai.deviceScan, Ai.cloudScan(onSend))
                         setPhoto(p.id) { it.copy(status = "done", ms = r.ms, source = r.source, found = r.found, room = if (it.roomSetByUser) it.room else r.room) }
@@ -176,15 +188,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val r = Ai.parseLine(line)
         val kind = if (r.kind in KINDS) r.kind else "other"
         val key = itemKey(r.room, kind, r.name)
-        if (r.source == Source.IN_CLOUD) sent = sent + Sent("Your words: “$line”", line.toByteArray().size)
+        if (r.source == Source.IN_CLOUD) sent = sent + Sent("Your words: “$line”", line.toByteArray().size, r.tokens)
         remerge(items.filter { it.key != key } + Item(key = key, room = r.room, kind = kind, label = r.name, count = r.count, devices = listOf(device), decision = "keep", origin = "spoken"))
         save()
     }
 
     suspend fun identify(key: String, crop: Bitmap, printed: String): Ai.Identified {
         val it = items.first { it.key == key }
-        return Ai.identify(crop, it.kind, it.label, printed) { n ->
-            sent = sent + Sent("Crop of ${it.name}" + if (printed.isNotEmpty()) " + printed text" else "", n)
+        return Ai.identify(crop, it.kind, it.label, printed) { n, t ->
+            sent = sent + Sent("Crop of ${it.name}" + (if (printed.isNotEmpty()) " + printed text" else ""), n, t)
             save()
         }
     }
@@ -200,8 +212,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Only the owner's words leave, shown to them first; counted on the ledger. */
     suspend fun searchShops(words: String): Ai.Identified {
-        return Ai.searchShops(words) { n ->
-            sent = sent + Sent("Your words, to search shops: “$words”", n)
+        return Ai.searchShops(words) { n, t ->
+            sent = sent + Sent("Your words, to search shops: “$words”", n, t)
             save()
         }
     }
@@ -242,7 +254,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             priceAsking = priceAsking + keys
             items = items.map { if (it.key in keys) it.copy(suggestError = null) else it }
             try {
-                val r = Ai.suggestPrices(b) { n -> sent = sent + Sent("Item words, to suggest prices: “${b.items.joinToString("; ", transform = ::priceWords)}”", n); save() }
+                val r = Ai.suggestPrices(b) { n, t -> sent = sent + Sent("Item words, to suggest prices: “${b.items.joinToString("; ", transform = ::priceWords)}”", n, t); save() }
                 // suggestPrices is ONLY_IN_CLOUD, so a response that doesn't report where it ran can only be the cloud (as in chooseShop).
                 val share = r.bytesSent / b.items.size
                 b.items.forEachIndexed { n, it ->
@@ -270,7 +282,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun editSuggestion(key: String) = update(key) { i -> i.suggested?.let { i.copy(price = it.accepted(), manualUsd = it.usd, suggested = null) } ?: i }
     fun skipSuggestion(key: String) = update(key) { i -> i.copy(suggested = null) }
 
-    fun policyResult() = policy(items, limit, californiaTotalLoss)
+    /** The last letter as the model wrote it, placeholders and all; the owner's details go in only for display. In memory only. */
+    var letter by mutableStateOf(""); private set
+    fun letterRequest() = letterPrompt(items, policyResult().listed)
+    fun filledLetter(text: String = letter) = fillLetter(text, household, insurer, policyNumber)
+
+    /** Sends only the kept list; streams into [letter]. Counted on the ledger only when it ran in the cloud. */
+    suspend fun writeLetter(): Ai.Letter {
+        letter = ""
+        return Ai.writeLetter(letterRequest(), { letter = it }) { n, t ->
+            sent = sent + Sent("Kept list, to write the cover letter", n, t)
+            save()
+        }.also { letter = it.text }
+    }
+
+    fun policyResult() = policy(items, limit, californiaTotalLoss, NoList(Ai.config.noListShare, Ai.config.noListCap))
 
     fun sharedFile(): File = File(getApplication<Application>().cacheDir, "afterlist-items.json").apply { writeText(Gson().toJson(toShared(items, device))) }
 
@@ -278,13 +304,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun wipe() {
         dir.deleteRecursively(); File(dir, "photos").mkdirs()
-        photos = emptyList(); items = emptyList(); sent = emptyList(); seq = 0; answers = emptyMap(); consent.clear()
-        household = ""; insurer = ""; policyNumber = ""
+        photos = emptyList(); items = emptyList(); sent = emptyList(); runs = Runs(); seq = 0; answers = emptyMap(); consent.clear()
+        household = ""; insurer = ""; policyNumber = ""; letter = ""
     }
 
-    private data class Saved(val seq: Int, val photos: List<Photo>, val items: List<Item>, val sent: List<Sent>, val limit: Double, val ca: Boolean, val answers: Map<String, Boolean>? = null, val household: String? = null, val insurer: String? = null, val policyNumber: String? = null)
+    private data class Saved(val seq: Int, val photos: List<Photo>, val items: List<Item>, val sent: List<Sent>, val limit: Double, val ca: Boolean, val answers: Map<String, Boolean>? = null, val household: String? = null, val insurer: String? = null, val policyNumber: String? = null, val runs: Runs? = null)
     fun save() {
-        val s = Saved(seq, photos.map { if (it.status == "scanning") it.copy(status = "waiting") else it }, items, sent, limit, californiaTotalLoss, answers, household, insurer, policyNumber)
+        val s = Saved(seq, photos.map { if (it.status == "scanning") it.copy(status = "waiting") else it }, items, sent, limit, californiaTotalLoss, answers, household, insurer, policyNumber, runs)
         runCatching { stateFile.writeText(Gson().toJson(s)) }
     }
     private fun restore() {
@@ -296,6 +322,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         fun Item.fixed() = copy(objects = objects ?: emptyList(), unsure = unsure ?: emptyList())
         seq = s.seq; photos = s.photos.map { it.fixed() }; sent = s.sent; limit = s.limit; californiaTotalLoss = s.ca
         answers = s.answers ?: emptyMap()
+        runs = s.runs ?: Runs()
         household = s.household ?: ""; insurer = s.insurer ?: ""; policyNumber = s.policyNumber ?: ""
         remerge(s.items.map { it.fixed() })
     }

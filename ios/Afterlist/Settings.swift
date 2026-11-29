@@ -4,6 +4,7 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
     @State private var confirmWipe = false
+    @State private var writing = false
 
     var body: some View {
         let done = model.photos.filter { $0.status == .done && $0.source != .inCloud }.count
@@ -22,11 +23,12 @@ struct SettingsView: View {
                     // Green and blue here mean only where something ran: on this iPhone, or in the cloud.
                     Ledger(icon: "iphone", tint: Pal.device, bg: Pal.deviceBg, label: "Read on this iPhone", value: plural(done, "photo"))
                     Ledger(icon: "cloud", tint: Pal.cloud, bg: Pal.cloudBg, label: "Sent to cloud", value: bytes(model.sent.reduce(0) { $0 + $1.bytes }))
+                    Ledger(icon: "checkmark", tint: Pal.device, bg: Pal.deviceBg, label: "AI runs on this iPhone", value: model.runs.summary)
                     if !model.handed.isEmpty {
                         Ledger(icon: "wifi", tint: Pal.ink2, bg: Pal.soft, label: "Sent to your devices on this Wi-Fi", value: bytes(model.handed.reduce(0) { $0 + $1.bytes }))
                     }
                     if model.sent.isEmpty && model.handed.isEmpty { Text("No photo has left this iPhone").font(.footnote).foregroundStyle(Pal.ink2) }
-                    ForEach(model.sent) { s in Text("\(s.what) · \(bytes(s.bytes))").font(.footnote).foregroundStyle(Pal.ink2) }
+                    ForEach(model.sent) { s in Text("\(s.what) · \(bytes(s.bytes))\((s.tokens ?? 0) > 0 ? " · \(s.tokens!.formatted(.number.locale(Locale(identifier: "en_US")))) tokens" : "")").font(.footnote).foregroundStyle(Pal.ink2) }
                     ForEach(model.handed) { h in Text("Photos and list to \(h.to), on this Wi-Fi · \(bytes(h.bytes))").font(.footnote).foregroundStyle(Pal.ink2) }
                 }
                 .padding(16).card()
@@ -34,6 +36,8 @@ struct SettingsView: View {
                 SectionLabel(text: "Your list").padding(.top, 12)
                 VStack(spacing: 0) {
                     ShareLink(item: model.exportURL()) { NavRow(icon: "square.and.arrow.down", text: "Export list") }
+                    Divider().padding(.horizontal, 16)
+                    Button { writing = true } label: { NavRow(icon: "envelope", text: "Write cover letter") }
                     Divider().padding(.horizontal, 16)
                     Button { nav.linking = true } label: { NavRow(icon: "wifi", text: "Connect a device on this Wi-Fi") }
                     Divider().padding(.horizontal, 16)
@@ -48,6 +52,7 @@ struct SettingsView: View {
         }
         .background(Pal.page)
         .navigationTitle("Settings")
+        .sheet(isPresented: $writing) { LetterSheet() }
         .confirmationDialog("Delete every photo, item and price from this iPhone?", isPresented: $confirmWipe, titleVisibility: .visible) {
             Button("Delete everything", role: .destructive) { model.wipe() }
         }
@@ -85,5 +90,72 @@ private struct NavRow: View {
         .foregroundStyle(color)
         .padding(16).frame(minHeight: 56)
         .contentShape(Rectangle())
+    }
+}
+
+/// Only the kept list leaves; the owner's name, insurer and policy number are filled in on this iPhone.
+struct LetterSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var source: Source?
+    @State private var ms: Int?
+    @State private var status = ""
+    @State private var writing = false
+
+    var body: some View {
+        let kept = model.view.filter { $0.decision == .keep }.count
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(kept > 0 ? "Sends only your kept list (\(plural(kept, "item")), \(bytes(model.letterPrompt.utf8.count))). Your name, insurer and policy number are filled in on this device." : "Keep some items first.")
+                        .font(.subheadline).foregroundStyle(Pal.ink2)
+                    if kept > 0 {
+                        Button(writing ? "Writing…" : "Write letter") { write() }.buttonStyle(DarkPill(wide: true)).disabled(writing)
+                    }
+                    if let source { SourceTag(source: source, ms: ms) }
+                    if !status.isEmpty { Text(status).font(.subheadline.bold()).foregroundStyle(Pal.failed) }
+                    if !text.isEmpty {
+                        Text(text).font(.body).foregroundStyle(Pal.ink).textSelection(.enabled)
+                            .padding(16).frame(maxWidth: .infinity, alignment: .leading).background(Pal.soft, in: .rect(cornerRadius: 18))
+                    }
+                    if !text.isEmpty && !writing {
+                        HStack {
+                            Button("Copy") {
+                                UIPasteboard.general.string = text
+                                AccessibilityNotification.Announcement("Letter copied").post()
+                            }
+                            .buttonStyle(SoftPill())
+                            ShareLink(item: text) { Text("Share") }.buttonStyle(SoftPill())
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .background(Pal.card)
+            .navigationTitle("Cover letter")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Close") { dismiss() } }
+        }
+        .onAppear { if !model.letterText.isEmpty { text = model.filled(model.letterText) } }
+    }
+
+    private func write() {
+        guard !writing else { return }
+        writing = true
+        status = ""; source = nil; ms = nil
+        let t0 = Date()
+        Task {
+            defer { writing = false }
+            do {
+                let r = try await model.writeLetter { text = $0 }
+                text = model.filled(r.text)
+                source = r.source
+                ms = Int(Date().timeIntervalSince(t0) * 1000)
+                AccessibilityNotification.Announcement("Cover letter written \(r.source == .onDevice ? "on this device" : "in the cloud")").post()
+            } catch {
+                status = "Not written: \(error.localizedDescription)"
+            }
+        }
     }
 }

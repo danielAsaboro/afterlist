@@ -313,6 +313,7 @@ fun PriceDialog(item: Item, vm: AppViewModel, onClose: () -> Unit) {
                     }
                 }
                 result?.let { r ->
+                    HowMatched(r)
                     r.candidates.forEach { c ->
                         Column(Modifier.fillMaxWidth().background(pal.soft, RoundedCornerShape(18.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -321,6 +322,7 @@ fun PriceDialog(item: Item, vm: AppViewModel, onClose: () -> Unit) {
                                 else Text(name, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                                 Text(usd(c.usd), fontWeight = FontWeight.Bold)
                             }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { r.source?.let { SourceTag(it) }; PageReadTag(r, c) }
                             if (c.why.isNotEmpty()) Text(c.why, fontSize = 13.sp, color = pal.ink2)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 TogglePill("This one", true) { vm.choose(item.key, c, "exact", r); onClose() }

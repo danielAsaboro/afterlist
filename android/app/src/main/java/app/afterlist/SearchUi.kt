@@ -264,6 +264,7 @@ fun ShopsSheet(vm: AppViewModel, words: String, onClose: () -> Unit) {
             }
             if (status.isNotEmpty()) Text(status, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             result?.let { r ->
+                HowMatched(r)
                 r.candidates.forEach { c ->
                     val nm = c.name.ifBlank { words }
                     Column(Modifier.fillMaxWidth().background(p.soft, RoundedCornerShape(18.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -272,7 +273,7 @@ fun ShopsSheet(vm: AppViewModel, words: String, onClose: () -> Unit) {
                             else Text(nm, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                             Text(usd(c.usd), fontWeight = FontWeight.Bold)
                         }
-                        r.source?.let { SourceTag(it) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { r.source?.let { SourceTag(it) }; PageReadTag(r, c) }
                         if (c.why.isNotEmpty()) Text(c.why, fontSize = 13.sp, color = p.ink2)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Box(Modifier.semantics(mergeDescendants = true) { contentDescription = "This one: $nm, ${usd(c.usd)}" }) {

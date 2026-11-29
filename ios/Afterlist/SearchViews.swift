@@ -180,6 +180,7 @@ struct ShopSheet: View {
                     }
                     if !status.isEmpty { Text(status).font(.subheadline.bold()).foregroundStyle(Pal.ink) }
                     if let r = result {
+                        HowMatched(thinking: r.thinking)
                         ForEach(r.candidates) { c in candidate(c, r) }
                         HStack { Spacer(); Button("None of these") { dismiss() }.foregroundStyle(Pal.ink2) }
                     }
@@ -209,7 +210,7 @@ struct ShopSheet: View {
                 Spacer()
                 Text(usd(c.usd)).bold().monospacedDigit()
             }
-            SourceTag(source: r.source)
+            HStack(spacing: 6) { SourceTag(source: r.source); if r.pageRead(c) { Tag(text: "Shop page read") } }
             if !c.why.isEmpty { Text(c.why).font(.subheadline).foregroundStyle(Pal.ink2) }
             HStack {
                 Button("This one") { choose(c, .exact, r) }.buttonStyle(SoftPill(selected: true))

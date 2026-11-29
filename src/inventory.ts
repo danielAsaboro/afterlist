@@ -172,10 +172,11 @@ export interface PolicyResult {
   unlocks: number;
 }
 
-export function policy(items: Item[], limit: number, californiaTotalLoss: boolean): PolicyResult {
+/** California SB 495 pays this share of the contents limit, up to the cap, without a list. Remote Config can update both. */
+export function policy(items: Item[], limit: number, californiaTotalLoss: boolean, noList = { share: 0.6, cap: 350_000 }): PolicyResult {
   const kept = items.filter((i) => i.decision === 'keep');
   const listed = kept.reduce((s, i) => s + lineTotal(i), 0);
-  const advance = californiaTotalLoss ? Math.min(0.6 * limit, 350_000) : 0;
+  const advance = californiaTotalLoss ? Math.min(noList.share * limit, noList.cap) : 0;
   const supported = Math.min(listed, limit);
   return {
     listed,

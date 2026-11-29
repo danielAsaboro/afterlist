@@ -47,6 +47,7 @@ describe('policy', () => {
     expect(policy([kept(100_000)], 200_000, true)).toMatchObject({ advance: 120_000, unlocks: 0 });
     expect(policy([kept(150_000), kept(100_000)], 200_000, true)).toMatchObject({ listed: 250_000, unlocks: 80_000 });
     expect(policy([kept(50_000)], 1_000_000, true).advance).toBe(350_000);
+    expect(policy([kept(50_000)], 100_000, true, { share: 0.5, cap: 40_000 }).advance).toBe(40_000);
   });
   it('outside California the list supports everything up to the limit', () => {
     expect(policy([kept(2_000, 3)], 100_000, false)).toMatchObject({ listed: 6_000, advance: 0, unlocks: 6_000 });

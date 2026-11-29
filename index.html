@@ -104,6 +104,23 @@
       </form>
     </dialog>
 
+    <dialog id="letter-dlg" class="sheet" aria-labelledby="letter-title" aria-describedby="letter-what">
+      <form method="dialog" class="say letter">
+        <div class="section-bar">
+          <h2 id="letter-title">Cover letter</h2>
+          <button value="cancel">Close</button>
+        </div>
+        <p id="letter-what"></p>
+        <button type="button" id="letter-send" class="primary">Write letter</button>
+        <div id="letter-tags" class="tags" role="status"></div>
+        <pre id="letter-text" class="letter-text"></pre>
+        <div id="letter-done" class="candidate-actions" hidden>
+          <button type="button" id="letter-copy">Copy</button>
+          <button type="button" id="letter-save">Download</button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="link" aria-labelledby="link-title">
       <div class="link">
         <div class="section-bar">

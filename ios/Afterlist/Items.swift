@@ -396,6 +396,7 @@ struct PriceSheet: View {
                         }
                     }
                     if let r = result {
+                        HowMatched(thinking: r.thinking)
                         ForEach(r.candidates) { c in
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(alignment: .firstTextBaseline) {
@@ -407,6 +408,7 @@ struct PriceSheet: View {
                                     Spacer()
                                     Text(usd(c.usd)).bold().monospacedDigit()
                                 }
+                                HStack(spacing: 6) { SourceTag(source: r.source); if r.pageRead(c) { Tag(text: "Shop page read") } }
                                 if !c.why.isEmpty { Text(c.why).font(.subheadline).foregroundStyle(Pal.ink2) }
                                 HStack {
                                     Button("This one") { choose(c, .exact, r) }.buttonStyle(SoftPill(selected: true))
@@ -435,7 +437,7 @@ struct PriceSheet: View {
         readSeq += 1
         let seq = readSeq
         Task {
-            let text = await LabelReader.read(c)
+            let text = await model.readLabel(c)
             if seq == readSeq { printed = text }
         }
     }
@@ -454,6 +456,21 @@ struct PriceSheet: View {
             defer { sending = false }
             do { result = try await model.identify(item.key, crop: c, printed: printed) }
             catch { status = "Nothing found: \(error.localizedDescription)" }
+        }
+    }
+}
+
+/// Gemini's own thought summary: how it searched and compared. Collapsed, plain text, only when one came back.
+struct HowMatched: View {
+    let thinking: String?
+    var body: some View {
+        if let t = thinking {
+            DisclosureGroup {
+                Text(t).font(.subheadline).foregroundStyle(Pal.ink2).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
+            } label: {
+                Text("How it matched").font(.subheadline.bold()).foregroundStyle(Pal.ink)
+            }
+            .tint(Pal.ink)
         }
     }
 }

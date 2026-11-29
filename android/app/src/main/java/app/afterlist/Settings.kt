@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -13,15 +15,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
 fun SettingsScreen(vm: AppViewModel) {
     val ctx = LocalContext.current
     var confirmWipe by remember { mutableStateOf(false) }
+    var writing by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         ScreenTitle("Settings")
         SectionLabel("On-device model", Modifier.padding(top = 12.dp))
@@ -40,13 +51,18 @@ fun SettingsScreen(vm: AppViewModel) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 LedgerRow(Ic.Phone, DeviceGreen, "Read on this phone", plural(vm.photos.count { it.status == "done" && it.source != Source.IN_CLOUD }, "photo"))
                 LedgerRow(Ic.Cloud, CloudBlue, "Sent to cloud", bytes(vm.sent.sumOf { it.bytes }))
+                LedgerRow(Ic.Check, DeviceGreen, "AI runs on this device", vm.runs.let { r -> if (r.all == 0) "—" else "${Math.round(100.0 * r.onDevice / r.all)}% · ${r.onDevice} of ${r.all}" })
                 if (vm.sent.isEmpty()) Text("No photo has left this phone", fontSize = 13.sp, color = pal.ink2)
-                vm.sent.forEach { Text("${it.what} · ${bytes(it.bytes)}", fontSize = 13.sp, color = pal.ink2) }
+                vm.sent.forEach { Text("${it.what} · ${bytes(it.bytes)}" + (if (it.tokens > 0) " · ${String.format(Locale.US, "%,d", it.tokens)} tokens" else ""), fontSize = 13.sp, color = pal.ink2) }
             }
         }
         SectionLabel("Your list", Modifier.padding(top = 12.dp))
         Soft(Modifier.fillMaxWidth()) {
             NavRow(Ic.Export, "Export list") { exportList(ctx, vm) }
+            if (vm.items.any { it.decision == "keep" }) {
+                HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = pal.rule)
+                NavRow(Ic.Pen, "Write cover letter") { writing = true }
+            }
             HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = pal.rule)
             NavRow(Ic.Share, "Share list to another device") { shareList(ctx, vm) }
         }
@@ -54,6 +70,7 @@ fun SettingsScreen(vm: AppViewModel) {
             NavRow(Ic.Trash, "Delete everything from this phone", MaterialTheme.colorScheme.error) { confirmWipe = true }
         }
     }
+    if (writing) LetterSheet(vm) { writing = false }
     if (confirmWipe) AlertDialog(
         onDismissRequest = { confirmWipe = false },
         containerColor = pal.card,
@@ -88,5 +105,55 @@ private fun NavRow(icon: ImageVector, label: String, color: Color = pal.ink, onC
         Spacer(Modifier.width(14.dp))
         Text(label, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = color, modifier = Modifier.weight(1f))
         Icon(Ic.Chevron, null, tint = pal.ink2, modifier = Modifier.size(18.dp))
+    }
+}
+
+/** Sends only the kept list, after the owner taps Write letter. The owner's details are filled in on this phone. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LetterSheet(vm: AppViewModel, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    val clip = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    val kept = vm.items.count { it.decision == "keep" }
+    val size = remember(vm.items) { vm.letterRequest().toByteArray(Charsets.UTF_8).size }
+    var sending by remember { mutableStateOf(false) }
+    var done by remember { mutableStateOf(vm.letter.isNotEmpty()) }
+    var result by remember { mutableStateOf<Ai.Letter?>(null) }
+    var ms by remember { mutableStateOf<Long?>(null) }
+    var error by remember { mutableStateOf("") }
+    val text = vm.filledLetter()
+    val p = pal
+    ModalBottomSheet(onDismissRequest = onClose, containerColor = p.card, shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Cover letter", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).semantics { heading() })
+                TextButton(onClick = onClose) { Text("Close", color = p.ink) }
+            }
+            Text("Sends only your kept list (${plural(kept, "item")}, ${bytes(size)}). Your name, insurer and policy number are filled in on this device.", fontSize = 14.sp, color = p.ink2)
+            DarkPill(if (sending) "Writing…" else "Write letter", Modifier.fillMaxWidth(), Ic.Pen, enabled = !sending) {
+                sending = true; done = false; result = null; error = ""
+                val t0 = System.currentTimeMillis()
+                scope.launch {
+                    runCatching { vm.writeLetter() }
+                        .onSuccess { result = it; ms = System.currentTimeMillis() - t0; done = true }
+                        .onFailure { error = "Not written: ${it.message}" }
+                    sending = false
+                }
+            }
+            Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+                result?.let { SourceTag(it.source, ms) }
+                if (error.isNotEmpty()) Text(error, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.error)
+            }
+            if (text.isNotEmpty()) SelectionContainer {
+                Text(text, fontSize = 15.sp, modifier = Modifier.fillMaxWidth().background(p.soft, RoundedCornerShape(18.dp)).padding(14.dp))
+            }
+            if (done && text.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TogglePill("Copy", false) { clip.setText(AnnotatedString(text)) }
+                TogglePill("Share", false) {
+                    ctx.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, text), "Share letter"))
+                }
+            }
+        }
     }
 }

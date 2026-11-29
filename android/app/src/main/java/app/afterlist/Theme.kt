@@ -20,6 +20,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -187,6 +188,29 @@ fun Field(value: String, onChange: (String) -> Unit, label: String? = null, modi
             focusedLabelColor = p.ink, unfocusedLabelColor = p.ink2, cursorColor = p.ink,
         ),
     )
+}
+
+/** Shown on a candidate whose shop page URL context actually read. */
+@Composable
+fun PageReadTag(r: Ai.Identified, c: Candidate) { if (pageRead(r.read, c.url)) Tag("Shop page read") }
+
+/** Gemini's own thought summary: how it searched and compared. Collapsed until asked; plain text, never markup. */
+@Composable
+fun HowMatched(r: Ai.Identified) {
+    val thinking = r.thinking ?: return
+    var open by remember(r) { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(14.dp))
+                .clickable(onClickLabel = if (open) "Hide" else "Show") { open = !open }.padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Ic.Chevron, null, tint = pal.ink, modifier = Modifier.size(16.dp).graphicsLayer { rotationZ = if (open) 90f else 0f })
+            Spacer(Modifier.width(8.dp))
+            Text("How it matched", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        }
+        if (open) Text(thinking, fontSize = 13.sp, color = pal.ink2)
+    }
 }
 
 @Composable

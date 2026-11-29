@@ -172,11 +172,12 @@ func combine(_ local: [Item], _ shared: [Item]) -> [Item] {
 
 struct Policy { var listed: Double; var unpriced: Int; var advance: Double; var unlocks: Double }
 
-/// California SB 495: 60% of the contents limit, up to $350,000, paid without a list after a total loss.
-func policy(_ items: [Item], limit: Double, californiaTotalLoss: Bool) -> Policy {
+/// California SB 495 pays this share of the contents limit, up to the cap, without a list after a total loss.
+/// Remote Config can update both (Config.swift).
+func policy(_ items: [Item], limit: Double, californiaTotalLoss: Bool, noList: (share: Double, cap: Double) = (0.6, 350_000)) -> Policy {
     let kept = items.filter { $0.decision == .keep }
     let listed = kept.reduce(0) { $0 + $1.lineTotal }
-    let advance = californiaTotalLoss ? min(0.6 * limit, 350_000) : 0
+    let advance = californiaTotalLoss ? min(noList.share * limit, noList.cap) : 0
     return Policy(listed: listed, unpriced: kept.filter { $0.unitPrice == nil }.count, advance: advance, unlocks: max(0, min(listed, limit) - advance))
 }
 

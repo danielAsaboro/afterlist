@@ -1,7 +1,7 @@
 import '@fontsource/atkinson-hyperlegible-next/400.css';
 import '@fontsource/atkinson-hyperlegible-next/700.css';
 import './style.css';
-import { availability, cloudConfigured, cloudScan, deviceScan, identifyItem, initializeDeviceModel, parseLine, readLabel, searchShops, suggestPrices, cloudError, type Availability, type Candidate, type Identified } from './firebase';
+import { availability, cloudConfigured, cloudScan, deviceScan, identifyItem, initializeDeviceModel, parseLine, readLabel, searchShops, suggestPrices, writeLetter, cloudError, config, loadConfig, onRan, type Availability, type Candidate, type Identified } from './firebase';
 import { CloudConsent, scanGated } from './cloudscan';
 import { acceptSuggested, combine, itemKey, lineTotal, mergeItems, parseShared, policy, toCsv, toShared, unitPrice, type Item, type Photo, type Seen } from './inventory';
 import { pairKey } from './group';
@@ -11,6 +11,7 @@ import { load, save } from './store';
 import { icon, type IconName } from './icons';
 import { labelFrom, parseQuery, searchItems, shopWords } from './search';
 import { batchWords, needsPrice, priceBatches, priceWords, type PriceBatch } from './prices';
+import { fillLetter, letterPrompt } from './letter';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 type Kid = Node | string | null | false | undefined;
@@ -41,9 +42,13 @@ const base64ById = new Map<string, string>();
 /** The owner's answers to "Same one?", by pair of sightings. */
 let answers: Record<string, boolean> = {};
 const remerge = () => { items = mergeItems(photos, items, answers); };
-const sent: { what: string; bytes: number }[] = [];
+/** Every cloud call: what went, its bytes, and the tokens the cloud reported for it. */
+const sent: { what: string; bytes: number; tokens?: number }[] = [];
 /** Bytes handed to the household's own devices over the same Wi-Fi link: never through a server. */
 const handed: { to: string; bytes: number }[] = [];
+/** Every model call, by where the SDK says it ran. */
+const calls = { on_device: 0, in_cloud: 0 };
+onRan((s) => { calls[s]++; persist(); });
 /** What other devices call this one; the owner can change it when connecting. */
 let myName = DEVICE === 'This phone' ? 'Phone' : 'Laptop';
 let seq = 0;
@@ -53,7 +58,7 @@ let ca = false;
 let household = '';
 let insurer = '';
 let policyNumber = '';
-const policyNow = () => policy(view(), Number(limit.replace(/[^0-9.]/g, '')) || 0, ca);
+const policyNow = () => policy(view(), Number(limit.replace(/[^0-9.]/g, '')) || 0, ca, { share: config.noListShare, cap: config.noListCap });
 
 // ---------- on-device model ----------
 let deviceReady = false;
@@ -99,7 +104,7 @@ async function downloadModel() {
 /** The owner's yes, per batch. In memory only: never saved, never assumed for the next batch. */
 const consent = new CloudConsent();
 const noDeviceModel = () => model === 'unavailable';
-const cloudOffer = () => noDeviceModel() && cloudConfigured;
+const cloudOffer = () => noDeviceModel() && cloudConfigured && config.cloudScan;
 /** Photos still waiting that the owner hasn't said yes to; with no model they wait until asked again. */
 const unasked = () => photos.filter((p) => p.status === 'waiting' && !consent.has(p.id));
 const cloudDlg = $<HTMLDialogElement>('cloud-dlg');
@@ -169,9 +174,9 @@ async function pump() {
       render();
       try {
         // Every cloud byte is counted as it is sent, on one ledger line per photo.
-        let line: { what: string; bytes: number } | null = null;
         const name = p.name;
-        const onSend = (n: number) => { if (!line) sent.push((line = { what: `Photo “${name}”, smaller copy, to scan`, bytes: 0 })); line.bytes += n; };
+        let line: { what: string; bytes: number; tokens?: number } | null = null;
+        const onSend = (n: number, t = 0) => { if (!line) sent.push((line = { what: `Photo “${name}”, smaller copy, to scan`, bytes: 0, tokens: 0 })); line.bytes += n; line.tokens = (line.tokens ?? 0) + t; };
         const r = await scanGated(p.id, base64ById.get(p.id)!, { deviceReady, noDeviceModel: noDeviceModel(), consent, device: deviceScan, cloud: cloudScan(onSend) });
         Object.assign(p, { status: 'done', ms: r.ms, source: r.source, found: r.found });
         if (!roomSetByUser.has(p.id)) p.room = r.room;
@@ -342,7 +347,7 @@ $('find-send').addEventListener('click', async () => {
   btn.setAttribute('aria-disabled', 'true');
   $('find-result').textContent = 'Searching shops…';
   try {
-    const r = await searchShops(f.words, (n) => { sent.push({ what: `Your words, to search shops: “${f.words}”`, bytes: n }); persist(); });
+    const r = await searchShops(f.words, (n, t) => { sent.push({ what: `Your words, to search shops: “${f.words}”`, bytes: n, tokens: t }); persist(); });
     $('find-result').textContent = `${plural(r.candidates.length, 'match', 'matches')} found in the cloud.`;
     btn.hidden = true;
     showShopCandidates(f, r);
@@ -385,11 +390,11 @@ function showShopCandidates(f: { words: string; targets: Item[] }, r: Identified
       el('div', { className: 'candidate-head' },
         c.url ? el('a', { href: c.url, target: '_blank', rel: 'noopener noreferrer' }, nm) : el('strong', {}, nm),
         el('span', { className: 'candidate-usd' }, usd(c.usd))),
-      el('div', { className: 'tags' }, tag(r.source)),
+      el('div', { className: 'tags' }, tag(r.source), pageTag(r, c)),
       c.why ? el('p', { className: 'candidate-why' }, c.why) : null,
       el('div', { className: 'candidate-actions' }, exact, close));
   });
-  $('find-candidates').replaceChildren(...list, el('li', { className: 'candidate-none' }, button('None of these', () => findDlg.close(), 'quiet')));
+  $('find-candidates').replaceChildren(...howMatched(r), ...list, el('li', { className: 'candidate-none' }, button('None of these', () => findDlg.close(), 'quiet')));
   if (r.searchHtml) {
     // Google Search suggestions must be shown with grounded results; isolate their markup.
     const host = el('div');
@@ -492,12 +497,13 @@ function showCandidates(it: Item, r: Identified) {
       el('div', { className: 'candidate-head' },
         c.url ? el('a', { href: c.url, target: '_blank', rel: 'noopener noreferrer' }, candidateName(c, it.kind)) : el('strong', {}, candidateName(c, it.kind)),
         el('span', { className: 'candidate-usd' }, usd(c.usd))),
+      el('div', { className: 'tags' }, tag(r.source), pageTag(r, c)),
       c.why ? el('p', { className: 'candidate-why' }, c.why) : null,
       el('div', { className: 'candidate-actions' }, exact, close));
   });
   const none = el('button', { type: 'button', className: 'quiet' }, 'None of these');
   none.addEventListener('click', () => dlg.close());
-  $('candidates').replaceChildren(...list, el('li', { className: 'candidate-none' }, none));
+  $('candidates').replaceChildren(...howMatched(r), ...list, el('li', { className: 'candidate-none' }, none));
   $('candidates').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
   if (r.searchHtml) {
     // Google Search suggestions must be shown with grounded results; isolate their markup.
@@ -517,7 +523,7 @@ $('crop-send').addEventListener('click', async () => {
   try {
     const b64 = await cropToJpeg(cropImg.src, crop);
     const it = pricing;
-    const r = await identifyItem(b64, it.kind, it.label, printed, (n) => { sent.push({ what: `Crop of ${it.label ?? it.kind}${printed ? ' + printed text' : ''}`, bytes: n }); persist(); });
+    const r = await identifyItem(b64, it.kind, it.label, printed, (n, t) => { sent.push({ what: `Crop of ${it.label ?? it.kind}${printed ? ' + printed text' : ''}`, bytes: n, tokens: t }); persist(); });
     $('price-result').textContent = '';
     showCandidates(it, r);
     render();
@@ -542,7 +548,7 @@ async function runSuggest(batches: PriceBatch[]): Promise<{ found: number; faile
     for (const it of b.items) { priceAsking.add(it.key); eachCopy(it.key, (i) => (i.suggestError = undefined)); }
     render();
     try {
-      const r = await suggestPrices(b, (n) => { sent.push({ what: `Item words, to suggest prices: “${quoteWords(b)}”`, bytes: n }); persist(); });
+      const r = await suggestPrices(b, (n, t) => { sent.push({ what: `Item words, to suggest prices: “${quoteWords(b)}”`, bytes: n, tokens: t }); persist(); });
       html ??= r.searchHtml;
       b.items.forEach((it, n) => {
         const c = r.perItem[n];
@@ -650,6 +656,48 @@ function download(name: string, type: string, text: string) {
   URL.revokeObjectURL(a.href);
 }
 const exportList = () => download('contents-list.csv', 'text/csv', toCsv(view(), photos));
+// ---------- cover letter: PREFER_IN_CLOUD, streamed; owner details filled in on this device ----------
+const letterDlg = $<HTMLDialogElement>('letter-dlg');
+let letterText = '';
+const letterDetails = () => ({ name: household, insurer, policy: policyNumber });
+function openLetter() {
+  const kept = view().filter((i) => i.decision === 'keep');
+  const prompt = letterPrompt(view(), policyNow().listed);
+  const can = cloudConfigured || deviceReady;
+  $('letter-what').textContent = !kept.length ? 'Keep some items first.'
+    : !can ? 'Needs the on-device model, or a deployment with the cloud set up.'
+    : cloudConfigured ? `Sends only your kept list (${plural(kept.length, 'item')}, ${bytes(new Blob([prompt]).size)}). Your name, insurer and policy number are filled in on this device.`
+    : 'Written on this device. Nothing is sent.';
+  $('letter-send').hidden = !kept.length || !can;
+  $('letter-text').textContent = letterText ? fillLetter(letterText, letterDetails()) : '';
+  $('letter-tags').replaceChildren();
+  $('letter-done').hidden = !letterText;
+  letterDlg.showModal();
+}
+$('letter-send').addEventListener('click', async () => {
+  const btn = $('letter-send');
+  if (btn.getAttribute('aria-disabled') === 'true') return;
+  btn.setAttribute('aria-disabled', 'true');
+  $('letter-done').hidden = true;
+  $('letter-tags').replaceChildren(el('span', { className: 'muted' }, 'Writing…'));
+  const out = $('letter-text');
+  const t0 = performance.now();
+  try {
+    const r = await writeLetter(letterPrompt(view(), policyNow().listed), (t) => { out.textContent = fillLetter(t, letterDetails()); }, (n, t) => { sent.push({ what: 'Kept list, to write the cover letter', bytes: n, tokens: t }); persist(); });
+    letterText = r.text;
+    out.textContent = fillLetter(r.text, letterDetails());
+    $('letter-tags').replaceChildren(tag(r.source, performance.now() - t0)!);
+    $('letter-done').hidden = false;
+    announce(`Cover letter written ${r.source === 'on_device' ? 'on this device' : 'in the cloud'}.`);
+  } catch (e) {
+    $('letter-tags').replaceChildren(el('span', { className: 'error' }, `Not written: ${cloudError(e)}`));
+  } finally {
+    btn.removeAttribute('aria-disabled');
+    render();
+  }
+});
+$('letter-copy').addEventListener('click', () => void navigator.clipboard.writeText($('letter-text').textContent ?? '').then(() => announce('Letter copied.')));
+$('letter-save').addEventListener('click', () => download('cover-letter.txt', 'text/plain', $('letter-text').textContent ?? ''));
 const shareList = () => download('afterlist-items.json', 'application/json', JSON.stringify(toShared(items, DEVICE), null, 1));
 async function wipe() {
   if (!confirm('Delete every photo, item and price from this device?')) return;
@@ -702,6 +750,11 @@ function tag(source?: string, ms?: number) {
   const onDevice = source === 'on_device';
   return el('span', { className: `tag ${onDevice ? 'device' : 'cloud'}` }, `${onDevice ? 'On this device' : 'Cloud'}${ms ? ` · ${(ms / 1000).toFixed(1)} s` : ''}`);
 }
+const urlKey = (u: string) => { try { const x = new URL(u); return `${x.host.replace(/^www\./, '')}${x.pathname.replace(/\/$/, '')}`; } catch { return u; } };
+/** The shop page behind a candidate was really fetched by URL context, not only named by the model. */
+const pageTag = (r: Identified, c: Candidate) => (c.url && r.read.some((u) => urlKey(u) === urlKey(c.url)) ? el('span', { className: 'tag' }, 'Shop page read') : null);
+/** Gemini's own thought summary: how it searched and compared. Plain text, never markup. */
+const howMatched = (r: Identified) => (r.thinking ? [el('li', { className: 'how-matched' }, el('details', {}, el('summary', {}, 'How it matched'), el('p', {}, r.thinking)))] : []);
 const roomTag = (room: string) => el('span', { className: 'tag room' }, cap(room));
 function photoStatus(p: Photo) {
   if (p.status === 'done') return tag(p.source, p.ms);
@@ -1017,6 +1070,7 @@ function settingsView(): View {
   const ledgerDevice = el('strong', {});
   const ledgerCloud = el('strong', {});
   const ledgerLocal = el('strong', {});
+  const ledgerRuns = el('strong', {});
   const localRow = el('div', { className: 'kv' }, el('span', { className: 'badge-icon' }, icon('wifi')), el('span', {}, 'Sent to your devices on this Wi-Fi'), ledgerLocal);
   const lines = el('ul', { className: 'ledger-lines' });
   const notice = el('p', { className: 'notice' }, 'Cloud not configured: pricing is off, everything else runs on this device.');
@@ -1033,7 +1087,9 @@ function settingsView(): View {
     ledgerCloud.textContent = bytes(sent.reduce((s, x) => s + x.bytes, 0));
     localRow.hidden = !handed.length;
     ledgerLocal.textContent = bytes(handed.reduce((s, x) => s + x.bytes, 0));
-    const ls = [...sent.map((s) => `${s.what} · ${bytes(s.bytes)}`), ...handed.map((h) => `Photos and list to ${h.to}, on this Wi-Fi · ${bytes(h.bytes)}`)];
+    const all = calls.on_device + calls.in_cloud;
+    ledgerRuns.textContent = all ? `${Math.round((100 * calls.on_device) / all)}% · ${calls.on_device} of ${all}` : '—';
+    const ls = [...sent.map((s) => `${s.what} · ${bytes(s.bytes)}${s.tokens ? ` · ${s.tokens.toLocaleString('en-US')} tokens` : ''}`), ...handed.map((h) => `Photos and list to ${h.to}, on this Wi-Fi · ${bytes(h.bytes)}`)];
     lines.replaceChildren(...(ls.length ? ls.map((l) => el('li', {}, l)) : [el('li', {}, 'No photo has left this device')]));
   };
   return {
@@ -1046,10 +1102,12 @@ function settingsView(): View {
       el('div', { className: 'card pad stack' },
         el('div', { className: 'kv' }, el('span', { className: 'badge-icon device' }, icon('phone')), el('span', {}, 'Read on this device'), ledgerDevice),
         el('div', { className: 'kv' }, el('span', { className: 'badge-icon cloud' }, icon('cloud')), el('span', {}, 'Sent to cloud'), ledgerCloud),
+        el('div', { className: 'kv' }, el('span', { className: 'badge-icon device' }, icon('check')), el('span', {}, 'AI runs on this device'), ledgerRuns),
         localRow, lines),
       el('h2', { className: 'block-title' }, 'Your list'),
       el('div', { className: 'card list-card' },
         navRow('export', 'Export list', exportList),
+        navRow('pen', 'Write cover letter', openLetter),
         navRow('wifi', 'Connect a device on this Wi-Fi', () => void openLinkDialog()),
         navRow('share', 'Share list to another device', shareList),
         navRow('import', 'Add a list from another device', () => importInput.click())),
@@ -1125,6 +1183,7 @@ function persist() {
       items,
       shared,
       sent,
+      calls,
       handed,
       name: myName,
       roomSetByUser: [...roomSetByUser],
@@ -1138,7 +1197,7 @@ function persist() {
   }, 400);
 }
 
-interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; shared?: Item[]; sent: typeof sent; handed?: typeof handed; name?: string; roomSetByUser: string[]; answers?: Record<string, boolean>; limit: string; ca: boolean; household?: string; insurer?: string; policyNumber?: string }
+interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; shared?: Item[]; sent: typeof sent; calls?: typeof calls; handed?: typeof handed; name?: string; roomSetByUser: string[]; answers?: Record<string, boolean>; limit: string; ca: boolean; household?: string; insurer?: string; policyNumber?: string }
 async function restore() {
   const st = await load<Saved>('v1');
   if (st) {
@@ -1149,6 +1208,7 @@ async function restore() {
     shared = st.shared ?? [];
     sent.push(...(st.sent ?? []));
     handed.push(...(st.handed ?? []));
+    Object.assign(calls, st.calls ?? {});
     if (st.name) myName = st.name;
     (st.roomSetByUser ?? []).forEach((id) => roomSetByUser.add(id));
     answers = st.answers ?? {};
@@ -1165,3 +1225,5 @@ async function restore() {
 render();
 // Rebuild once the saved state is in, so form views show it.
 void Promise.all([restore(), checkModel()]).then(() => { mounted = ''; render(); pump(); });
+// Remote Config: settings can change without a release; the defaults hold until (and unless) it arrives.
+void loadConfig().then(() => { mounted = ''; render(); });
