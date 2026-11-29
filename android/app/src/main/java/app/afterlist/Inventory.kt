@@ -16,6 +16,8 @@ data class Photo(
     val roomSetByUser: Boolean = false,
     val status: String = "waiting", // waiting | scanning | done | failed
     val ms: Long? = null,
+    /** Where the scan really ran (null in saves from before the cloud scan: those all ran on this phone). */
+    val source: Source? = null,
     val error: String? = null,
     val found: List<Found> = emptyList(),
     /** Object boxes with embeddings from the on-device detector. Never leave the device. */

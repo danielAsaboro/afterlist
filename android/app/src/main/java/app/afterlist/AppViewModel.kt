@@ -27,10 +27,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var sent by mutableStateOf(listOf<Sent>()); private set
     var limit by mutableStateOf(150_000.0)
     var californiaTotalLoss by mutableStateOf(false)
+    /** The household and policy the list is for. Kept on this phone only; never exported or sent. */
+    var household by mutableStateOf("")
+    var insurer by mutableStateOf("")
+    var policyNumber by mutableStateOf("")
     var modelState by mutableStateOf("Checking on-device model…"); private set
     var deviceReady by mutableStateOf(false); private set
     var canDownload by mutableStateOf(false); private set
     var busy by mutableStateOf(false); private set
+    /** True only when this phone has no on-device model at all (not merely one still to download). */
+    var noDeviceModel by mutableStateOf(false); private set
+    /** The owner's yes to the cloud scan, per batch. In memory only: never saved, never assumed for the next batch. */
+    private val consent = CloudConsent()
+    /** Photos the consent question is open for; empty when it isn't showing. */
+    var askingCloud by mutableStateOf(listOf<String>()); private set
+    val cloudOffer get() = noDeviceModel && Ai.cloudConfigured
+    /** Photos still waiting that the owner hasn't said yes to; with no model they wait until asked again. */
+    fun unasked() = photos.filter { it.status == "waiting" && !consent.has(it.id) }.map { it.id }
+    fun hasCloudYes(id: String) = consent.has(id)
     private var seq = 0
     /** The owner's answers to "Same one?", by pair of sightings. */
     private var answers = mapOf<String, Boolean>()
@@ -51,13 +65,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val s = runCatching { Ai.status() }.getOrNull()
         deviceReady = s == OnDeviceModelStatus.AVAILABLE
         canDownload = s == OnDeviceModelStatus.DOWNLOADABLE
+        noDeviceModel = s != OnDeviceModelStatus.AVAILABLE && s != OnDeviceModelStatus.DOWNLOADABLE && s != OnDeviceModelStatus.DOWNLOADING
         modelState = when (s) {
             OnDeviceModelStatus.AVAILABLE -> "On-device model ready"
             OnDeviceModelStatus.DOWNLOADABLE -> "On-device model not downloaded"
             OnDeviceModelStatus.DOWNLOADING -> "Downloading on-device model…"
-            else -> "No on-device model on this phone: photos can’t be read"
+            else -> if (Ai.cloudConfigured) "No on-device model on this phone: photos are read in the cloud only if you say yes" else "No on-device model on this phone: photos can’t be read"
         }
-        if (deviceReady) pump()
+        pump()
     }
 
     fun download() = viewModelScope.launch {
@@ -68,6 +83,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun add(uris: List<Uri>) = viewModelScope.launch {
         busy = true
+        val before = photos.map { it.id }.toSet()
         withContext(Dispatchers.IO) {
             val cr = getApplication<Application>().contentResolver
             for (uri in uris) {
@@ -78,6 +94,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         busy = false
         save(); pump()
+        // This batch only. Earlier photos the owner said Not now to stay unread until asked from Photos.
+        if (cloudOffer) askCloud(photos.filter { it.id !in before && it.status == "waiting" }.map { it.id })
+    }
+
+    /** Asks before anything leaves; the answer comes back through [answerCloud]. */
+    fun askCloud(ids: List<String>) { if (ids.isNotEmpty() && cloudOffer && askingCloud.isEmpty()) askingCloud = ids }
+
+    /** Not now (or dismissing) sends nothing. */
+    fun answerCloud(yes: Boolean) {
+        if (yes) consent.grant(askingCloud)
+        askingCloud = emptyList()
+        pump()
     }
 
     private fun frames(uri: Uri, everySec: Double = 2.0, max: Int = 12): List<Bitmap> {
@@ -101,19 +129,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun bitmap(id: String): Bitmap? = BitmapFactory.decodeFile(imageFile(id).path)
 
-    /** One photo at a time, on this phone only, while the app is open (AICore runs in the foreground only). */
+    /** One photo at a time, on this phone; in the cloud only on the owner's yes. While the app is open (AICore runs in the foreground only). */
     fun pump() {
-        if (scanning || !deviceReady) return
+        if (scanning) return
         scanning = true
         viewModelScope.launch {
             try {
                 while (true) {
-                    val p = photos.firstOrNull { it.status == "waiting" } ?: break
+                    val p = photos.firstOrNull { it.status == "waiting" && (deviceReady || consent.has(it.id)) } ?: break
                     setPhoto(p.id) { it.copy(status = "scanning") }
                     val bmp = withContext(Dispatchers.IO) { bitmap(p.id) }
                     try {
-                        val r = Ai.scan(bmp ?: error("Can’t read image"))
-                        setPhoto(p.id) { it.copy(status = "done", ms = r.ms, found = r.found, room = if (it.roomSetByUser) it.room else r.room) }
+                        val jpeg = withContext(Dispatchers.IO) { imageFile(p.id).readBytes() }
+                        // Every cloud byte is counted as it is sent, on one ledger line per photo.
+                        var line = -1
+                        val onSend = { n: Int ->
+                            if (line < 0) { line = sent.size; sent = sent + Sent("Photo “${p.name}”, smaller copy, to scan", 0) }
+                            sent = sent.mapIndexed { i, s -> if (i == line) s.copy(bytes = s.bytes + n) else s }
+                        }
+                        val r = scanGated(p.id, Ai.ScanImage(bmp ?: error("Can’t read image"), jpeg), deviceReady, noDeviceModel, consent, Ai.deviceScan, Ai.cloudScan(onSend))
+                        setPhoto(p.id) { it.copy(status = "done", ms = r.ms, source = r.source, found = r.found, room = if (it.roomSetByUser) it.room else r.room) }
                         // Boxes and embeddings to tell objects apart across photos; a failure only loses the grouping.
                         val seen = withContext(Dispatchers.Default) { runCatching { Objects.find(getApplication(), p.id, bmp) }.getOrDefault(emptyList()) }
                         setPhoto(p.id) { it.copy(sightings = seen) }
@@ -148,16 +183,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun identify(key: String, crop: Bitmap, printed: String): Ai.Identified {
         val it = items.first { it.key == key }
-        val r = Ai.identify(crop, it.kind, it.label, printed)
-        sent = sent + Sent("Crop of ${it.name}" + if (printed.isNotEmpty()) " + printed text" else "", r.bytesSent)
-        save()
-        return r
+        return Ai.identify(crop, it.kind, it.label, printed) { n ->
+            sent = sent + Sent("Crop of ${it.name}" + if (printed.isNotEmpty()) " + printed text" else "", n)
+            save()
+        }
     }
 
     /** The owner picked a candidate: "exact" or "close". */
     fun choose(key: String, c: Candidate, match: String, r: Ai.Identified) {
         val p = Price(c.make, c.model, c.usd, r.sources, Source.IN_CLOUD, r.bytesSent, match, c.url.ifBlank { null }, c.why.ifBlank { null })
         update(key) { i -> i.copy(price = p, decision = if (i.decision == "pending") "keep" else i.decision) }
+    }
+
+    /** What the owner typed or said to search their own list. Matched on this phone only; never sent unless they search shops. */
+    var query by mutableStateOf("")
+
+    /** Only the owner's words leave, shown to them first; counted on the ledger. */
+    suspend fun searchShops(words: String): Ai.Identified {
+        return Ai.searchShops(words) { n ->
+            sent = sent + Sent("Your words, to search shops: “$words”", n)
+            save()
+        }
+    }
+
+    /**
+     * The owner picked a shop candidate ("exact" or "close") for an item on the list, or, with [targetKey] null,
+     * for a new item named from their words. Returns the item's name.
+     */
+    fun chooseShop(targetKey: String?, words: String, c: Candidate, match: String, r: Ai.Identified): String {
+        // The cloud call reports where it ran; searchShops is ONLY_IN_CLOUD, so a missing report can only be the cloud.
+        val p = Price(c.make, c.model, c.usd, r.sources, r.source ?: Source.IN_CLOUD, r.bytesSent, match, c.url.ifBlank { null }, c.why.ifBlank { null })
+        val target = targetKey?.let { k -> items.firstOrNull { it.key == k } }
+        if (target != null) {
+            update(target.key) { i -> i.copy(price = p, decision = if (i.decision == "pending") "keep" else i.decision) }
+            return target.name
+        }
+        val pq = parseQuery(words)
+        val kind = pq.kinds.firstOrNull() ?: "other"
+        val room = pq.room ?: "other"
+        val name = labelFrom(words)
+        val key = itemKey(room, kind, name)
+        remerge(items.filter { it.key != key } + Item(key = key, room = room, kind = kind, label = name, count = 1, devices = listOf(device), decision = "keep", origin = "spoken", price = p))
+        save()
+        return name
     }
 
     fun policyResult() = policy(items, limit, californiaTotalLoss)
@@ -168,12 +236,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun wipe() {
         dir.deleteRecursively(); File(dir, "photos").mkdirs()
-        photos = emptyList(); items = emptyList(); sent = emptyList(); seq = 0; answers = emptyMap()
+        photos = emptyList(); items = emptyList(); sent = emptyList(); seq = 0; answers = emptyMap(); consent.clear()
+        household = ""; insurer = ""; policyNumber = ""
     }
 
-    private data class Saved(val seq: Int, val photos: List<Photo>, val items: List<Item>, val sent: List<Sent>, val limit: Double, val ca: Boolean, val answers: Map<String, Boolean>? = null)
+    private data class Saved(val seq: Int, val photos: List<Photo>, val items: List<Item>, val sent: List<Sent>, val limit: Double, val ca: Boolean, val answers: Map<String, Boolean>? = null, val household: String? = null, val insurer: String? = null, val policyNumber: String? = null)
     fun save() {
-        val s = Saved(seq, photos.map { if (it.status == "scanning") it.copy(status = "waiting") else it }, items, sent, limit, californiaTotalLoss, answers)
+        val s = Saved(seq, photos.map { if (it.status == "scanning") it.copy(status = "waiting") else it }, items, sent, limit, californiaTotalLoss, answers, household, insurer, policyNumber)
         runCatching { stateFile.writeText(Gson().toJson(s)) }
     }
     private fun restore() {
@@ -185,6 +254,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         fun Item.fixed() = copy(objects = objects ?: emptyList(), unsure = unsure ?: emptyList())
         seq = s.seq; photos = s.photos.map { it.fixed() }; sent = s.sent; limit = s.limit; californiaTotalLoss = s.ca
         answers = s.answers ?: emptyMap()
+        household = s.household ?: ""; insurer = s.insurer ?: ""; policyNumber = s.policyNumber ?: ""
         remerge(s.items.map { it.fixed() })
     }
 

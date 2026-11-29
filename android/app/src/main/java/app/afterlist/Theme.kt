@@ -1,0 +1,205 @@
+package app.afterlist
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/** Warm neutrals with one accent (the warm gradient). Device green and cloud blue still mean only where something ran. */
+data class Palette(
+    val dark: Boolean, val page: Color, val card: Color, val soft: Color, val ink: Color, val ink2: Color, val rule: Color,
+    val accent: Color, val tagBg: Color, val tagInk: Color, val error: Color,
+)
+
+val LightPalette = Palette(false, Color(0xFFF0EEEB), Color(0xFFFFFFFF), Color(0xFFF6F4F1), Color(0xFF1B1B1A), Color(0xFF6B675F), Color(0xFFE3DFD8), Color(0xFFEE5A24), Color(0xFFFCE1D2), Color(0xFFA8431C), Color(0xFFA3261A))
+val DarkPalette = Palette(true, Color(0xFF121211), Color(0xFF1D1C1A), Color(0xFF262522), Color(0xFFF2F0EA), Color(0xFFA8A398), Color(0xFF34322E), Color(0xFFF4703D), Color(0xFF43271B), Color(0xFFF7B293), Color(0xFFF2A097))
+val LocalPalette = staticCompositionLocalOf { LightPalette }
+val pal: Palette @Composable @ReadOnlyComposable get() = LocalPalette.current
+
+val DeviceGreen = Color(0xFF146C43)
+val CloudBlue = Color(0xFF0B57D0)
+
+@Composable
+fun AfterlistTheme(content: @Composable () -> Unit) {
+    val p = if (isSystemInDarkTheme()) DarkPalette else LightPalette
+    val base = if (p.dark) darkColorScheme() else lightColorScheme()
+    val scheme = base.copy(
+        primary = p.ink, onPrimary = p.page, background = p.page, onBackground = p.ink, surface = p.page, onSurface = p.ink, onSurfaceVariant = p.ink2,
+        surfaceVariant = p.soft, surfaceContainerLowest = p.card, surfaceContainerLow = p.card, surfaceContainer = p.card, surfaceContainerHigh = p.card, surfaceContainerHighest = p.soft,
+        outline = p.ink2, outlineVariant = p.rule, secondaryContainer = p.soft, onSecondaryContainer = p.ink, error = p.error,
+    )
+    CompositionLocalProvider(LocalPalette provides p) {
+        MaterialTheme(colorScheme = scheme, shapes = Shapes(extraSmall = RoundedCornerShape(8.dp), small = RoundedCornerShape(12.dp), medium = RoundedCornerShape(16.dp), large = RoundedCornerShape(24.dp), extraLarge = RoundedCornerShape(28.dp))) {
+            Surface(Modifier.fillMaxSize(), color = p.page, content = content)
+        }
+    }
+}
+
+/** The one accent: a warm orange sweep over a muted mauve. */
+fun Modifier.warmGradient() = drawBehind {
+    // Darkened enough for white text at 4.5:1 where text sits; same stops as --warm on the web.
+    drawRect(Brush.linearGradient(0f to Color(0xFF7A6E7A), 0.55f to Color(0xFFC0553A), 1f to Color(0xFFE8501A), start = Offset(0f, size.height), end = Offset(size.width, 0f)))
+    drawRect(Brush.radialGradient(listOf(Color(0xFFFF7A3D).copy(alpha = 0.7f), Color.Transparent), center = Offset(size.width * 0.92f, size.height * 0.08f), radius = size.maxDimension * 0.55f))
+    drawRect(Brush.radialGradient(listOf(Color(0xFF6C6878).copy(alpha = 0.55f), Color.Transparent), center = Offset(0f, size.height * 0.8f), radius = size.maxDimension * 0.6f))
+}
+
+fun cap(s: String) = s.replaceFirstChar(Char::uppercase)
+fun plural(n: Int, one: String, many: String = one + "s") = "$n ${if (n == 1) one else many}"
+
+/** A white card on a soft shadow (an outline in dark mode, where shadows don't show). */
+@Composable
+fun Soft(modifier: Modifier = Modifier, radius: Dp = 24.dp, onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
+    val shape = RoundedCornerShape(radius)
+    val p = pal
+    Column(
+        modifier.shadow(if (p.dark) 0.dp else 14.dp, shape, ambientColor = Color.Black.copy(alpha = 0.08f), spotColor = Color.Black.copy(alpha = 0.10f))
+            .clip(shape).background(p.card)
+            .then(if (p.dark) Modifier.border(1.dp, p.rule, shape) else Modifier)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        content = content,
+    )
+}
+
+/** The primary action: a dark pill (light in dark mode). */
+@Composable
+fun DarkPill(text: String, modifier: Modifier = Modifier, icon: ImageVector? = null, enabled: Boolean = true, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(50)
+    val p = pal
+    val bg = if (p.dark) Brush.verticalGradient(listOf(Color(0xFFF4F2EE), Color(0xFFD9D5CD))) else Brush.verticalGradient(listOf(Color(0xFF4A4946), Color(0xFF1B1B1A)))
+    val fg = if (p.dark) Color(0xFF161615) else Color.White
+    Row(
+        modifier.height(50.dp).alpha(if (enabled) 1f else 0.4f)
+            .shadow(if (enabled && !p.dark) 10.dp else 0.dp, shape, spotColor = Color.Black.copy(alpha = 0.3f))
+            .clip(shape).background(bg).clickable(enabled, onClick = onClick).padding(horizontal = 22.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
+    ) {
+        icon?.let { Icon(it, null, tint = fg, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)) }
+        Text(text, color = fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+/** A white pill with an icon, for the shortcuts on Home. */
+@Composable
+fun ActionChip(icon: ImageVector, text: String, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(50)
+    val p = pal
+    Row(
+        Modifier.shadow(if (p.dark) 0.dp else 8.dp, shape, ambientColor = Color.Black.copy(alpha = 0.06f), spotColor = Color.Black.copy(alpha = 0.08f))
+            .clip(shape).background(p.card).then(if (p.dark) Modifier.border(1.dp, p.rule, shape) else Modifier)
+            .clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = p.ink2, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(text, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.ink)
+    }
+}
+
+/** On/off pill, e.g. Keep and Not ours. */
+@Composable
+fun TogglePill(text: String, selected: Boolean, icon: ImageVector? = null, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(50)
+    val p = pal
+    Row(
+        Modifier.height(38.dp).clip(shape).background(if (selected) p.ink else p.soft)
+            .border(1.dp, if (selected) p.ink else p.rule, shape).clickable(onClick = onClick).padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (selected && icon != null) { Icon(icon, null, tint = p.page, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)) }
+        Text(text, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = if (selected) p.page else p.ink)
+    }
+}
+
+/** A peach label, e.g. the room a photo belongs to. */
+@Composable
+fun Tag(text: String) {
+    val p = pal
+    Text(text, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.tagInk, maxLines = 1,
+        modifier = Modifier.background(p.tagBg, RoundedCornerShape(50)).padding(horizontal = 10.dp, vertical = 4.dp))
+}
+
+@Composable
+fun RoundIconButton(icon: ImageVector, contentDescription: String, onClick: () -> Unit) {
+    val p = pal
+    Box(
+        Modifier.size(48.dp).shadow(if (p.dark) 0.dp else 10.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.08f), spotColor = Color.Black.copy(alpha = 0.10f))
+            .clip(CircleShape).background(p.card).then(if (p.dark) Modifier.border(1.dp, p.rule, CircleShape) else Modifier).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { Icon(icon, contentDescription, tint = p.ink, modifier = Modifier.size(22.dp)) }
+}
+
+@Composable
+fun ScreenTitle(text: String) = Text(text, fontSize = 30.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp, color = pal.ink)
+
+@Composable
+fun SectionLabel(text: String, modifier: Modifier = Modifier, action: String? = null, onAction: () -> Unit = {}) {
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp, color = pal.ink, modifier = Modifier.weight(1f))
+        if (action != null) Text(action, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = pal.ink2, modifier = Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onAction).padding(horizontal = 8.dp, vertical = 4.dp))
+    }
+}
+
+/** A pushed screen's header: round back button, title, optional actions. */
+@Composable
+fun Header(title: String, onBack: () -> Unit, trailing: @Composable RowScope.() -> Unit = {}) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        RoundIconButton(Ic.Back, "Back", onBack)
+        Spacer(Modifier.width(14.dp))
+        Text(title, fontSize = 24.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        trailing()
+    }
+}
+
+@Composable
+fun Field(value: String, onChange: (String) -> Unit, label: String? = null, modifier: Modifier = Modifier.fillMaxWidth(), placeholder: String? = null, number: Boolean = false, prefix: String? = null) {
+    val p = pal
+    OutlinedTextField(
+        value, onChange, modifier, singleLine = true, shape = RoundedCornerShape(16.dp),
+        label = label?.let { { Text(it) } }, placeholder = placeholder?.let { { Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis) } }, prefix = prefix?.let { { Text(it) } },
+        keyboardOptions = if (number) KeyboardOptions(keyboardType = KeyboardType.Number) else KeyboardOptions.Default,
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = p.ink, unfocusedBorderColor = p.rule, focusedContainerColor = p.card, unfocusedContainerColor = p.soft,
+            focusedLabelColor = p.ink, unfocusedLabelColor = p.ink2, cursorColor = p.ink,
+        ),
+    )
+}
+
+@Composable
+fun SourceTag(source: Source, ms: Long? = null) {
+    val c = if (source == Source.ON_DEVICE) DeviceGreen else CloudBlue
+    Text(
+        if (source == Source.ON_DEVICE) "On this device" + (ms?.let { " · %.1f s".format(it / 1000.0) } ?: "") else "Cloud",
+        color = c, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+        modifier = Modifier.background(c.copy(alpha = 0.12f), RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 3.dp),
+    )
+}
+
+/** One stored photo, decoded off the main thread. */
+@Composable
+fun rememberPhoto(vm: AppViewModel, id: String?): Bitmap? =
+    produceState<Bitmap?>(null, id) { value = id?.let { withContext(Dispatchers.IO) { vm.bitmap(it) } } }.value

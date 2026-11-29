@@ -18,39 +18,17 @@ struct SpokenItem {
     @Guide(.range(1...50)) var count: Int
 }
 
-/// Everything here runs on Apple's on-device model. Photos never leave the iPhone.
+/// Everything here runs on Apple's on-device model. The cloud scan (Cloud.scanner) is a separate runner, used only
+/// on an iPhone with no on-device model and only for photos the owner said yes to.
 enum Scanner {
     static let scanPrompt = "This is a photo of a room in someone's home. List each kind of belonging you can clearly see, from the list. Only things a home insurance contents claim would include; not walls, windows, floors or built-in fixtures such as sinks, toilets, bathtubs or fitted cabinets. Do not guess at things you cannot see. Also say which room it is."
     static let countPrompt = "For each kind of thing, how many can you clearly see in this photo? Use 0 if it is not clearly visible."
 
     static var availability: SystemLanguageModel.Availability { SystemLanguageModel.default.availability }
 
-    /// Two passes, as on the web: list kinds from the closed vocabulary (fast), then count each listed kind;
-    /// 0 drops kinds listed only because they were in the vocabulary, and the rest get real counts.
-    static func scan(_ image: CGImage) async throws -> (room: Room, found: [Found], ms: Int) {
-        let t0 = Date()
-        let first = try await LanguageModelSession().respond(generating: Scan.self) {
-            scanPrompt
-            Attachment(image)
-        }.content
-        let ms = { Int(Date().timeIntervalSince(t0) * 1000) }
-        let kinds = Array(Set(first.kinds.map(\.rawValue))).sorted()
-        guard !kinds.isEmpty else { return (first.room, [], ms()) }
-
-        let root = DynamicGenerationSchema(name: "Counts", properties: kinds.map {
-            DynamicGenerationSchema.Property(name: $0, schema: DynamicGenerationSchema(type: Int.self))
-        })
-        let schema = try GenerationSchema(root: root, dependencies: [])
-        let counted = try await LanguageModelSession().respond(schema: schema) {
-            countPrompt
-            Attachment(image)
-        }.content
-        let found = kinds.compactMap { k -> Found? in
-            let n = (try? counted.value(Int.self, forProperty: k)) ?? 0
-            return n > 0 ? Found(kind: k, count: min(n, 20)) : nil
-        }
-        return (first.room, found, ms())
-    }
+    /// Two passes, as on the web (see `twoPass` in CloudScan.swift): list kinds from the closed vocabulary (fast),
+    /// then count each listed kind; 0 drops kinds listed only because they were in the vocabulary.
+    @MainActor static let device: ScanRunner = DeviceScan()
 
     static func linePrompt(_ line: String) -> String {
         "The owner of a home that was lost is describing one belonging from memory. Turn it into fields. Use room \"other\" if they did not say a room. Do not add anything they did not say.\n\nOwner: \"\(line)\""
@@ -58,6 +36,29 @@ enum Scanner {
 
     static func parse(_ line: String) async throws -> SpokenItem {
         try await LanguageModelSession().respond(to: linePrompt(line), generating: SpokenItem.self).content
+    }
+}
+
+/// Apple's on-device model. A failure is reported, never retried in the cloud.
+private struct DeviceScan: ScanRunner {
+    let runsOn = Source.onDevice
+    func list(_ image: ScanImage) async throws -> ListPass {
+        let first = try await LanguageModelSession().respond(generating: Scan.self) {
+            Scanner.scanPrompt
+            Attachment(image.cg)
+        }.content
+        return ListPass(room: first.room.rawValue, kinds: first.kinds.map(\.rawValue), source: .onDevice, bytesSent: 0)
+    }
+    func count(_ image: ScanImage, kinds: [String]) async throws -> CountPass {
+        let root = DynamicGenerationSchema(name: "Counts", properties: kinds.map {
+            DynamicGenerationSchema.Property(name: $0, schema: DynamicGenerationSchema(type: Int.self))
+        })
+        let schema = try GenerationSchema(root: root, dependencies: [])
+        let counted = try await LanguageModelSession().respond(schema: schema) {
+            Scanner.countPrompt
+            Attachment(image.cg)
+        }.content
+        return CountPass(counts: Dictionary(uniqueKeysWithValues: kinds.map { ($0, (try? counted.value(Int.self, forProperty: $0)) ?? 0) }), source: .onDevice, bytesSent: 0)
     }
 }
 

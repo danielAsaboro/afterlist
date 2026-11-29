@@ -1,8 +1,10 @@
 import { initializeApp } from 'firebase/app';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, type LanguageModelCreateOptions } from 'firebase/ai';
-import { KINDS, ROOMS, isKind, isRoom, type Room } from './vocab';
+import { KINDS, ROOMS, isRoom, type Room } from './vocab';
 import { cleanPrinted, parseCandidates, type Candidate, type Source } from './inventory';
+import { callBytes, twoPass, type Pass, type Runner } from './cloudscan';
+export type { ScanResult } from './cloudscan';
 export type { Candidate };
 
 const env = import.meta.env;
@@ -24,7 +26,8 @@ const app = initializeApp(cloudConfigured ? firebaseConfig : { apiKey: 'unconfig
 
 if (cloudConfigured) {
   if (env.DEV && env.VITE_APPCHECK_DEBUG === 'true') {
-    (self as unknown as { FIREBASE_APPCHECK_DEBUG_TOKEN: boolean }).FIREBASE_APPCHECK_DEBUG_TOKEN = true;
+    // A token already registered in the console (VITE_APPCHECK_DEBUG_TOKEN, .env.local only), else the SDK prints a new one.
+    (self as unknown as { FIREBASE_APPCHECK_DEBUG_TOKEN: boolean | string }).FIREBASE_APPCHECK_DEBUG_TOKEN = env.VITE_APPCHECK_DEBUG_TOKEN || true;
   }
   initializeAppCheck(app, { provider: new ReCaptchaEnterpriseProvider(env.VITE_RECAPTCHA_SITE_KEY), isTokenAutoRefreshEnabled: true });
 }
@@ -41,7 +44,9 @@ const textOptions: LanguageModelCreateOptions = {
   expectedOutputs: [{ type: 'text', languages: ['en'] }],
 };
 
-// ---------- 1. Photo scan: ONLY_ON_DEVICE. Family photos never go to the cloud, not even as a fallback. ----------
+// ---------- 1. Photo scan: ONLY_ON_DEVICE by default. ----------
+// The cloud scan exists only for devices with no on-device model at all, and runs only on photos the
+// owner said yes to, batch by batch (see `scanGated` in cloudscan.ts). It never runs as a fallback.
 const scanSchema = {
   type: 'object',
   properties: {
@@ -50,27 +55,24 @@ const scanSchema = {
   },
   required: ['room', 'kinds'],
 };
-const COUNT_PROMPT = 'For each kind of thing, how many can you clearly see in this photo? Use 0 if it is not clearly visible.';
-const SCAN_PROMPT = `This is a photo of a room in someone's home. List each kind of belonging you can clearly see, from the list. Only things a home insurance contents claim would include; not walls, windows, floors or built-in fixtures such as sinks, toilets, bathtubs or fitted cabinets. Do not guess at things you cannot see. Also say which room it is.`;
+/**
+ * The cloud refuses the on-device schema as "too many states" (a 60-word enum array with maxItems, bounded integers),
+ * so its copy keeps the closed vocabulary and drops the limits; twoPass enforces them (25 kinds, counts 0–20).
+ */
+const cloudScanSchema = { ...scanSchema, properties: { ...scanSchema.properties, kinds: { type: 'array', items: scanSchema.properties.kinds.items } } };
+const cloudCountSchema = (kinds: string[]) => ({ type: 'object', properties: Object.fromEntries(kinds.map((k) => [k, { type: 'integer' }])), required: kinds });
+const countSchema = (kinds: string[]) => ({ type: 'object', properties: Object.fromEntries(kinds.map((k) => [k, { type: 'integer', minimum: 0, maximum: 20 }])), required: kinds });
+export const COUNT_PROMPT = 'For each kind of thing, how many can you clearly see in this photo? Use 0 if it is not clearly visible.';
+export const SCAN_PROMPT = `This is a photo of a room in someone's home. List each kind of belonging you can clearly see, from the list. Only things a home insurance contents claim would include; not walls, windows, floors or built-in fixtures such as sinks, toilets, bathtubs or fitted cabinets. Do not guess at things you cannot see. Also say which room it is.`;
 const scanModel = getGenerativeModel(ai, { mode: InferenceMode.ONLY_ON_DEVICE, onDeviceParams: { createOptions: imageOptions, promptOptions: { responseConstraint: scanSchema } } });
 
 /** The count schema depends on what the first pass listed, so the model is built per photo (cheap). */
 const countModel = (kinds: string[]) =>
-  getGenerativeModel(ai, {
-    mode: InferenceMode.ONLY_ON_DEVICE,
-    onDeviceParams: {
-      createOptions: imageOptions,
-      promptOptions: { responseConstraint: { type: 'object', properties: Object.fromEntries(kinds.map((k) => [k, { type: 'integer', minimum: 0, maximum: 20 }])), required: kinds } },
-    },
-  });
+  getGenerativeModel(ai, { mode: InferenceMode.ONLY_ON_DEVICE, onDeviceParams: { createOptions: imageOptions, promptOptions: { responseConstraint: countSchema(kinds) } } });
 
-export interface ScanResult {
-  room: Room;
-  found: { kind: string; count: number; confirmed: boolean }[];
-  ms: number;
-  source: Source;
-  calls: number;
-}
+/** Same prompts and schemas, in the cloud. Built only after the owner's yes; the SDK sends nothing until called. */
+const cloudJson = (schema: Record<string, unknown>) =>
+  getGenerativeModel(ai, { mode: InferenceMode.ONLY_IN_CLOUD, inCloudParams: { model: CLOUD_MODEL, generationConfig: { responseMimeType: 'application/json', responseJsonSchema: schema, temperature: 0 } } });
 
 const imagePart = (base64: string) => ({ type: 'inlineData' as const, inlineData: { mimeType: 'image/jpeg', data: base64 } });
 
@@ -79,27 +81,40 @@ function sourceOf(r: { inferenceSource?: string }): Source {
   return r.inferenceSource;
 }
 
+type Model = ReturnType<typeof getGenerativeModel>;
 /**
- * Two passes. The first lists kinds from the closed vocabulary (a plain list is fast: 1.5–4 s).
- * On its own it lists vocabulary it was given (spike: 6.4 invented per kitchen photo), so the second
- * asks how many of each listed kind are clearly visible; 0 drops the kind and the rest get real counts.
- * Every call is on-device; an on-device failure is reported, never retried in the cloud.
+ * [onSend] hears the bytes of each cloud request that went out: on a reply, or on a failure after the
+ * request was made. An App Check refusal happens before the request, so nothing left and nothing is counted.
  */
-export async function scanPhoto(base64: string): Promise<ScanResult> {
-  const t0 = performance.now();
-  const r = await scanModel.generateContent([SCAN_PROMPT, imagePart(base64)]);
-  if (sourceOf(r.response) !== 'on_device') throw new Error('Scan did not run on this device');
-  const raw = JSON.parse(r.response.text()) as { room: string; kinds: string[] };
-  const kinds = [...new Set((raw.kinds ?? []).filter(isKind))];
-  const room = isRoom(raw.room) ? raw.room : 'other';
-  if (!kinds.length) return { room, found: [], ms: Math.round(performance.now() - t0), source: 'on_device', calls: 1 };
-
-  const c = await countModel(kinds).generateContent([COUNT_PROMPT, imagePart(base64)]);
-  if (sourceOf(c.response) !== 'on_device') throw new Error('Count did not run on this device');
-  const counts = JSON.parse(c.response.text()) as Record<string, number>;
-  const found = kinds.filter((k) => (counts[k] ?? 0) > 0).map((kind) => ({ kind, count: Math.min(20, Math.round(counts[kind])), confirmed: true }));
-  return { room, found, ms: Math.round(performance.now() - t0), source: 'on_device', calls: 2 };
+async function pass(m: Model, prompt: string, base64: string, onSend?: (bytes: number) => void): Promise<Pass> {
+  const sent = onSend ? callBytes(base64, prompt) : 0;
+  let r;
+  try {
+    r = await m.generateContent([prompt, imagePart(base64)]);
+  } catch (e) {
+    if (!/appCheck\//.test((e as Error).message)) onSend?.(sent);
+    throw e;
+  }
+  onSend?.(sent);
+  return { text: r.response.text(), source: sourceOf(r.response), bytesSent: sent };
 }
+
+/** Every call is on-device; an on-device failure is reported, never retried in the cloud. */
+export const deviceScan: Runner = {
+  where: 'on_device',
+  list: (b) => pass(scanModel, SCAN_PROMPT, b),
+  count: (b, kinds) => pass(countModel(kinds), COUNT_PROMPT, b),
+};
+
+/** Sends the downscaled photo (the same JPEG the on-device scan reads) twice: list, then count. */
+export const cloudScan = (onSend: (bytes: number) => void): Runner => ({
+  where: 'in_cloud',
+  list: async (b) => { if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment'); return pass(cloudJson(cloudScanSchema), SCAN_PROMPT, b, onSend); },
+  count: (b, kinds) => pass(cloudJson(cloudCountSchema(kinds)), COUNT_PROMPT, b, onSend),
+});
+
+/** On this device only (the eval harness uses it). */
+export const scanPhoto = (base64: string) => twoPass(deviceScan, base64);
 
 // ---------- 2. Spoken or typed line: PREFER_ON_DEVICE. Only the words the owner chose to say. ----------
 const lineSchema = {
@@ -156,14 +171,59 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
 
 export interface Identified { candidates: Candidate[]; sources: { title: string; uri: string }[]; source: Source; bytesSent: number; searchHtml?: string }
 
-export async function identifyItem(cropBase64: string, kind: string, label: string | undefined, printed: string): Promise<Identified> {
+/** [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal). */
+export async function identifyItem(cropBase64: string, kind: string, label: string | undefined, printed: string, onSend: (bytes: number) => void): Promise<Identified> {
   if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment');
-  const r = await identifyModel.generateContent([IDENTIFY_PROMPT(kind, label, printed), imagePart(cropBase64)]);
+  const bytesSent = Math.round((cropBase64.length * 3) / 4) + new Blob([printed]).size;
+  let r;
+  try {
+    r = await identifyModel.generateContent([IDENTIFY_PROMPT(kind, label, printed), imagePart(cropBase64)]);
+  } catch (e) {
+    if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
+    throw e;
+  }
+  onSend(bytesSent);
   const candidates = parseCandidates(r.response.text());
   if (!candidates.length) throw new Error('No match found');
   const meta = r.response.candidates?.[0]?.groundingMetadata;
   const sources = (meta?.groundingChunks ?? []).flatMap((c) => (c.web?.uri ? [{ title: c.web.title ?? c.web.uri, uri: c.web.uri }] : [])).slice(0, 3);
-  return { candidates, sources, source: sourceOf(r.response), bytesSent: Math.round((cropBase64.length * 3) / 4) + new Blob([printed]).size, searchHtml: meta?.searchEntryPoint?.renderedContent };
+  return { candidates, sources, source: sourceOf(r.response), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent };
+}
+
+// ---------- 4. Search shops by the owner's words: ONLY_IN_CLOUD with Google Search. ----------
+// Only the words the owner typed or said leave the device, shown to them first; no photo, no list.
+export const SHOP_PROMPT = (words: string) => `The owner of a home lost in a fire, flood or burglary must list one belonging on a home insurance contents claim. In their own words it was: "${words}".
+Find that product, or if it is not specific enough, the closest comparable new products. Search shops and the maker's catalogue.
+Reply with only this JSON, no prose:
+{"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
+Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words.`;
+
+/** [onSend] hears the bytes once the request has gone out, on a reply or on a failure after sending (not on an App Check refusal). */
+export async function searchShops(words: string, onSend: (bytes: number) => void): Promise<Identified> {
+  if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment');
+  const bytesSent = new Blob([words]).size;
+  let r;
+  try {
+    r = await identifyModel.generateContent(SHOP_PROMPT(words));
+  } catch (e) {
+    if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
+    throw e;
+  }
+  onSend(bytesSent);
+  const candidates = parseCandidates(r.response.text());
+  if (!candidates.length) throw new Error('No match found');
+  const meta = r.response.candidates?.[0]?.groundingMetadata;
+  const sources = (meta?.groundingChunks ?? []).flatMap((c) => (c.web?.uri ? [{ title: c.web.title ?? c.web.uri, uri: c.web.uri }] : [])).slice(0, 3);
+  return { candidates, sources, source: sourceOf(r.response), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent };
+}
+
+/** A cloud failure in words the owner can act on; the SDK's own message is long and technical. */
+export function cloudError(e: unknown): string {
+  const m = (e as Error)?.message ?? String(e);
+  if (/\[429|quota|RESOURCE_EXHAUSTED/i.test(m)) return 'The cloud is over its limit right now. Try again later.';
+  if (/appCheck\//.test(m)) return 'This app couldn’t prove it is genuine (App Check). Nothing was sent.';
+  if (/fetch-error|network|Failed to fetch/i.test(m)) return 'Couldn’t reach the cloud. Check the connection and try again.';
+  return m.length > 140 ? `${m.slice(0, 140)}…` : m;
 }
 
 // ---------- on-device model state ----------

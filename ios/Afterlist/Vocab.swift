@@ -15,3 +15,32 @@ enum Kind: String, CaseIterable, Codable, Sendable {
     case tableLamp = "table lamp", floorLamp = "floor lamp", ceilingOrWallLight = "ceiling or wall light", rug, curtains, framedArt = "framed art", mirror, vase, pottedPlant = "potted plant", books, clock
     case piano, guitar, bicycle, cushionsOrThrows = "cushions or throws", bedding, towels, shoes, clothesOrBags = "clothes or bags", toys, airConditionerOrHeater = "air conditioner or heater"
 }
+
+/// Everyday words for a kind, for search. Same table as the web (`src/vocab.ts`) and Android (`Vocab.kt`).
+let kindAliases: [String: [Kind]] = [
+    "couch": [.sofa], "settee": [.sofa], "loveseat": [.sofa], "recliner": [.armchair],
+    "table": [.coffeeTable, .sideTable, .diningTable], "bedside": [.nightstand],
+    "closet": [.wardrobe], "armoire": [.wardrobe], "drawers": [.dresser], "bookcase": [.bookshelf], "shelf": [.bookshelf], "shelves": [.bookshelf],
+    "tv": [.television], "telly": [.television], "monitor": [.computerMonitor], "screen": [.computerMonitor, .television],
+    "computer": [.desktopComputer, .laptop], "pc": [.desktopComputer], "macbook": [.laptop], "notebook": [.laptop],
+    "playstation": [.gameConsole], "xbox": [.gameConsole], "nintendo": [.gameConsole], "console": [.gameConsole],
+    "headset": [.headphones], "earphones": [.headphones], "earbuds": [.headphones], "airpods": [.headphones],
+    "fridge": [.refrigerator], "freezer": [.refrigerator], "stove": [.ovenOrStove], "oven": [.ovenOrStove], "cooker": [.ovenOrStove], "range": [.ovenOrStove],
+    "washer": [.washingMachine], "espresso": [.coffeeMachine],
+    "lamp": [.tableLamp, .floorLamp], "light": [.ceilingOrWallLight, .tableLamp, .floorLamp], "chandelier": [.ceilingOrWallLight],
+    "carpet": [.rug], "drapes": [.curtains], "blinds": [.curtains],
+    "painting": [.framedArt], "picture": [.framedArt], "print": [.framedArt], "poster": [.framedArt], "art": [.framedArt],
+    "plant": [.pottedPlant], "book": [.books], "bike": [.bicycle],
+    "cushion": [.cushionsOrThrows], "throw": [.cushionsOrThrows], "pillow": [.cushionsOrThrows, .bedding],
+    "duvet": [.bedding], "sheets": [.bedding], "blanket": [.bedding], "quilt": [.bedding],
+    "sneakers": [.shoes], "boots": [.shoes], "trainers": [.shoes],
+    "clothes": [.clothesOrBags], "shirt": [.clothesOrBags], "jacket": [.clothesOrBags], "coat": [.clothesOrBags], "dress": [.clothesOrBags], "bag": [.clothesOrBags], "handbag": [.clothesOrBags],
+    "heater": [.airConditionerOrHeater], "ac": [.airConditionerOrHeater], "fan": [.airConditionerOrHeater],
+]
+
+/// Everyday words for a room, for search. In the web table's order (search tries longer names first, then this order).
+let roomAliases: [(String, Room)] = [
+    ("lounge", .livingRoom), ("sitting room", .livingRoom), ("family room", .livingRoom), ("den", .livingRoom),
+    ("study", .office), ("bath", .bathroom), ("restroom", .bathroom), ("hall", .hallway), ("entryway", .hallway),
+    ("garden", .outdoor), ("yard", .outdoor), ("patio", .outdoor), ("porch", .outdoor), ("balcony", .outdoor), ("dining", .diningRoom),
+]
