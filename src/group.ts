@@ -29,8 +29,14 @@ export const DETECTOR_KINDS: Record<string, string[]> = {
   bicycle: ['bicycle'],
   backpack: ['clothes or bags'],
   handbag: ['clothes or bags'],
-  suitcase: ['clothes or bags'],
+  suitcase: ['luggage', 'clothes or bags'],
   'teddy bear': ['toys'],
+  'cell phone': ['phone'],
+  'hair drier': ['hair dryer or straightener'],
+  'sports ball': ['sports equipment'], 'baseball bat': ['sports equipment'], 'baseball glove': ['sports equipment'],
+  skateboard: ['sports equipment'], surfboard: ['sports equipment'], 'tennis racket': ['sports equipment'],
+  skis: ['sports equipment'], snowboard: ['sports equipment'],
+  // Cups, bowls and cutlery are left out, like books: too many to count one by one.
 };
 
 export const standsFor = (label: string, kind: string) => DETECTOR_KINDS[label]?.includes(kind) ?? false;

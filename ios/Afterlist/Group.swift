@@ -68,6 +68,15 @@ let VISION_KINDS: [String: [String]] = [
     "lamp": ["table lamp", "floor lamp"], "curtain": ["curtains"], "painting": ["framed art"], "art": ["framed art"], "frame": ["framed art"],
     "vase": ["vase"], "plant": ["potted plant"], "decorative_plant": ["potted plant"], "clock": ["clock"], "piano": ["piano"], "guitar": ["guitar"],
     "bicycle": ["bicycle"], "pillow": ["cushions or throws"], "bedding": ["bedding"], "shoes": ["shoes"], "bag": ["clothes or bags"], "toy": ["toys"], "electric_fan": ["air conditioner or heater"],
+    // Labels checked against VNClassifyImageRequest.supportedIdentifiers(). Dishes and cutlery are left out: too many to count.
+    "jewelry": ["jewelry"], "watch": ["watch"], "phone": ["phone"], "eyeglasses": ["glasses or sunglasses"], "sunglasses": ["glasses or sunglasses"],
+    "cosmetic_tool": ["perfume or cosmetics"], "luggage": ["luggage"], "suitcase": ["luggage"], "vacuum": ["vacuum cleaner"], "iron_clothing": ["iron"],
+    "sewing": ["sewing machine"], "cookware": ["cookware"], "pan": ["cookware"], "steamer_cookware": ["cookware"], "tool": ["tools"], "toolbox": ["tools"],
+    "mower": ["lawn mower"], "grill": ["barbecue grill"], "sports_equipment": ["sports equipment"], "ski_equipment": ["sports equipment"],
+    "golf_club": ["sports equipment"], "baseball_bat": ["sports equipment"], "surfboard": ["sports equipment"],
+    "musical_instrument": ["musical instrument"], "string_instrument": ["musical instrument"], "violin": ["musical instrument"], "cello": ["musical instrument"],
+    "drum": ["musical instrument"], "saxophone": ["musical instrument"], "trumpet": ["musical instrument"], "flute": ["musical instrument"],
+    "stroller": ["stroller or pram"], "figurine": ["ornaments or collectibles"], "statue": ["ornaments or collectibles"], "trophy": ["ornaments or collectibles"],
 ]
 
 /// Boxes, kinds and an embedding per box, on this iPhone (Vision). Vision has no general object detector,

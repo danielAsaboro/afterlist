@@ -6,6 +6,7 @@ struct ItemsView: View {
     @Environment(Nav.self) private var nav
     let room: Room?
     @State private var pricing: Item?
+    @State private var suggesting: SuggestBatches?
 
     var body: some View {
         let inRoom = model.view.filter { room == nil || $0.room == room }
@@ -22,6 +23,12 @@ struct ItemsView: View {
                     if !pending.isEmpty {
                         Button("Keep all") { for it in pending { model.update(it.key) { $0.decision = .keep } } }.buttonStyle(SoftPill())
                     }
+                }
+                let unpriced = Cloud.configured ? its.filter(Prices.needsPrice).count : 0
+                if unpriced > 0 {
+                    Button { suggesting = SuggestBatches(batches: Prices.batches(its)) } label: { Label("Suggest prices (\(unpriced))", systemImage: "cloud") }
+                        .buttonStyle(SoftPill())
+                        .accessibilityHint("Shows the words that will be sent first")
                 }
                 if inRoom.isEmpty {
                     VStack(spacing: 16) {
@@ -52,7 +59,108 @@ struct ItemsView: View {
             }
         }
         .sheet(item: $pricing) { it in PriceSheet(item: it) }
+        .sheet(item: $suggesting) { s in SuggestPricesSheet(batches: s.batches) }
     }
+}
+
+struct SuggestBatches: Identifiable { let id = UUID(); let batches: [Prices.Batch] }
+
+/// One confirmation for the batch: every word that will leave, room by room, then one call per room.
+struct SuggestPricesSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let batches: [Prices.Batch]
+    @State private var sending = false
+    @State private var done = false
+    @State private var status = ""
+
+    var body: some View {
+        let n = batches.reduce(0) { $0 + $1.items.count }
+        let size = batches.reduce(0) { $0 + Prices.batchWords($1).utf8.count }
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Only these words leave your iPhone, to Google Search (Firebase AI Logic, Gemini). No photos.")
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(batches.enumerated()), id: \.offset) { k, b in
+                            if k == 0 || batches[k - 1].room != b.room {
+                                Text(b.room.title).font(.footnote).foregroundStyle(Pal.ink2).padding(.top, k == 0 ? 0 : 6)
+                            }
+                            ForEach(b.items) { it in Text("“\(Prices.words(it))”").bold() }
+                        }
+                    }
+                    .padding(14).frame(maxWidth: .infinity, alignment: .leading).background(Pal.soft, in: .rect(cornerRadius: 16))
+                    Text("\(plural(n, "item")) · \(plural(batches.count, "request")) (one per room) · \(size) bytes").font(.footnote).foregroundStyle(Pal.ink2)
+                    if !done {
+                        Button(sending ? "Asking the web…" : "Suggest prices") {
+                            sending = true; status = "Asking the web for prices…"
+                            Task {
+                                let r = await model.suggest(batches)
+                                status = "\(plural(r.found, "price")) suggested" + (r.failed > 0 ? ", \(r.failed) left blank" : "") + (r.error.map { " (\($0))" } ?? "") + (r.found > 0 ? ". Accept, edit or skip each one on its card." : ". Try again from any card.")
+                                sending = false; done = true
+                            }
+                        }
+                        .buttonStyle(DarkPill(wide: true)).disabled(sending)
+                    }
+                    if !status.isEmpty { Text(status).bold().accessibilityAddTraits(.updatesFrequently) }
+                }
+                .padding(20)
+            }
+            .navigationTitle("Suggest prices from the web")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(done ? "Done" : "Close") { dismiss() }.disabled(sending) } }
+        }
+        .interactiveDismissDisabled(sending)
+    }
+}
+
+/// Under a kept item with no price: the words and an ask, a wait, a suggestion to accept, edit or skip, or a retry.
+struct SuggestStrip: View {
+    @Environment(AppModel.self) private var model
+    let item: Item
+
+    var body: some View {
+        let words = Prices.words(item)
+        VStack(alignment: .leading, spacing: 8) {
+            if model.priceAsking.contains(item.key) {
+                Text("Asking the web for a price for “\(words)”…").font(.footnote).foregroundStyle(Pal.ink2)
+            } else if let s = item.suggested {
+                HStack(spacing: 6) {
+                    SourceTag(source: s.source)
+                    Text("Suggestion").font(.caption2.bold()).padding(.horizontal, 8).padding(.vertical, 2)
+                        .overlay(Capsule().stroke(Pal.rule, style: StrokeStyle(lineWidth: 1, dash: [3]))).foregroundStyle(Pal.ink2)
+                    let name = s.name.isEmpty ? item.name : s.name
+                    if let u = URL(string: s.url), u.scheme?.hasPrefix("http") == true {
+                        Link(name, destination: u).font(.footnote.bold()).underline().foregroundStyle(Pal.ink).lineLimit(1)
+                    } else {
+                        Text(name).font(.footnote.bold()).lineLimit(1)
+                    }
+                    Spacer()
+                    Text(usd(s.usd)).bold().monospacedDigit()
+                }
+                if !s.why.isEmpty { Text(s.why).font(.footnote).foregroundStyle(Pal.ink2) }
+                HStack(spacing: 8) {
+                    Button("Accept") { model.acceptSuggestion(item.key) }.buttonStyle(SoftPill(selected: true))
+                        .accessibilityLabel("Accept \(name(s)), \(usd(s.usd)), for \(item.name)")
+                    Button("Edit") { model.editSuggestion(item.key) }.buttonStyle(SoftPill())
+                        .accessibilityLabel("Edit the suggested price for \(item.name)")
+                    Button("Skip") { model.skipSuggestion(item.key) }.buttonStyle(SoftPill())
+                        .accessibilityLabel("Skip the suggested price for \(item.name)")
+                }
+            } else {
+                if let e = item.suggestError { Text("No price yet: \(e)").font(.footnote).foregroundStyle(.red) }
+                Text("Only these words leave your iPhone: “\(words)”").font(.footnote)
+                Button {
+                    Task { await model.suggest([Prices.Batch(room: item.room, items: [item])]) }
+                } label: { Label(item.suggestError == nil ? "Suggest a price" : "Try again", systemImage: "cloud") }
+                    .buttonStyle(SoftPill())
+                    .accessibilityLabel("\(item.suggestError == nil ? "Suggest" : "Try again: suggest") a price for \(item.name). Sends only: \(words)")
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Pal.soft, in: .rect(cornerRadius: 16))
+    }
+
+    private func name(_ s: Suggested) -> String { s.name.isEmpty ? item.name : s.name }
 }
 
 struct ItemCard: View {
@@ -100,6 +208,7 @@ struct ItemCard: View {
                     }
                 }
             }
+            if item.decision == .keep && item.unitPrice == nil && Cloud.configured { SuggestStrip(item: item) }
             if let p = item.price {
                 HStack(spacing: 6) {
                     SourceTag(source: p.source)
@@ -140,6 +249,8 @@ struct ItemCard: View {
         .card()
         .opacity(item.decision == .reject ? 0.55 : 1)
         .onAppear { manual = item.manualUsd.map { String(Int($0)) } ?? "" }
+        // Edit on a suggestion fills the owner's own field.
+        .onChange(of: item.manualUsd) { _, v in let t = v.map { String(Int($0)) } ?? ""; if t != manual { manual = t } }
     }
 
     private var evidence: String {

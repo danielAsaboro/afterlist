@@ -100,6 +100,45 @@ enum Cloud {
         return Identified(candidates: candidates, sources: Array(links.prefix(3)), bytesSent: bytes)
     }
 
+    /// One reply for a room batch: a candidate per item (nil where nothing was found).
+    struct Suggestions: Sendable {
+        var perItem: [Candidate?]
+        var sources: [Price.Link]
+        var bytesSent: Int
+        /// This SDK class only calls the cloud, so every reply really ran there.
+        var source: Source = .inCloud
+    }
+
+    /// Suggest prices for kept items: cloud with Google Search. Only each item's name and room leave (Prices.batchWords), shown first; no photo.
+    /// [onSend] hears the bytes once the words have gone out: on a reply, or on a failure after sending (not an App Check refusal).
+    @MainActor static func suggestPrices(_ batch: Prices.Batch, onSend: @MainActor (Int) -> Void) async throws -> Suggestions {
+        guard configured else { throw CloudError.notConfigured }
+        let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
+        let gm = ai.generativeModel(modelName: model, tools: [.googleSearch(), .urlContext()])
+        let bytes = Prices.batchWords(batch).utf8.count
+        let r: GenerateContentResponse
+        do { r = try await gm.generateContent(Prices.prompt(batch.items.map(Prices.words))) } catch {
+            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes) }
+            throw error
+        }
+        onSend(bytes)
+        let links = (r.candidates.first?.groundingMetadata?.groundingChunks ?? []).compactMap { c -> Price.Link? in
+            guard let uri = c.web?.uri else { return nil }
+            return Price.Link(title: c.web?.title ?? uri, uri: uri)
+        }
+        return Suggestions(perItem: Prices.parse(r.text ?? "", count: batch.items.count), sources: Array(links.prefix(3)), bytesSent: bytes)
+    }
+
+    /// A cloud failure in words the owner can act on (same wording as the web's cloudError).
+    static func friendly(_ error: Error) -> String {
+        let m = String(describing: error)
+        if m.range(of: "429|quota|RESOURCE_EXHAUSTED", options: [.regularExpression, .caseInsensitive]) != nil { return "The cloud is over its limit right now. Try again later." }
+        if m.range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) != nil { return "This app couldn’t prove it is genuine (App Check). Nothing was sent." }
+        if m.range(of: "offline|network|timed out|NSURLErrorDomain", options: [.regularExpression, .caseInsensitive]) != nil { return "Couldn’t reach the cloud. Check the connection and try again." }
+        let d = error.localizedDescription
+        return d.count > 140 ? String(d.prefix(140)) + "…" : d
+    }
+
     /// Spoken or typed line → fields through Firebase hybrid: Apple's on-device model first, Gemini as fallback.
     /// Only the owner's own words can fall back. Without Firebase, the on-device model is used directly.
     static func parse(_ line: String) async throws -> (item: SpokenItem, source: Source) {

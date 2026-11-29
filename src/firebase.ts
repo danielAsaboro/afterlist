@@ -4,6 +4,7 @@ import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, type Languag
 import { KINDS, ROOMS, isRoom, type Room } from './vocab';
 import { cleanPrinted, parseCandidates, type Candidate, type Source } from './inventory';
 import { callBytes, twoPass, type Pass, type Runner } from './cloudscan';
+import { PRICE_PROMPT, batchWords, parseSuggestions, priceWords, type PriceBatch } from './prices';
 export type { ScanResult } from './cloudscan';
 export type { Candidate };
 
@@ -215,6 +216,29 @@ export async function searchShops(words: string, onSend: (bytes: number) => void
   const meta = r.response.candidates?.[0]?.groundingMetadata;
   const sources = (meta?.groundingChunks ?? []).flatMap((c) => (c.web?.uri ? [{ title: c.web.title ?? c.web.uri, uri: c.web.uri }] : [])).slice(0, 3);
   return { candidates, sources, source: sourceOf(r.response), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent };
+}
+
+// ---------- 5. Suggest prices for kept items: ONLY_IN_CLOUD with Google Search, words only. ----------
+// One call per room batch. Only each item's name and room leave the device (batchWords), shown to the owner first; no photo.
+export interface Suggestions { perItem: (Candidate | undefined)[]; sources: { title: string; uri: string }[]; source: Source; bytesSent: number; searchHtml?: string }
+
+/** [onSend] hears the bytes once the request has gone out, on a reply or on a failure after sending (not on an App Check refusal). */
+export async function suggestPrices(batch: PriceBatch, onSend: (bytes: number) => void): Promise<Suggestions> {
+  if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment');
+  const words = batchWords(batch);
+  const bytesSent = new Blob([words]).size;
+  let r;
+  try {
+    r = await identifyModel.generateContent(PRICE_PROMPT(batch.items.map(priceWords)));
+  } catch (e) {
+    if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
+    throw e;
+  }
+  onSend(bytesSent);
+  const perItem = parseSuggestions(r.response.text(), batch.items.length);
+  const meta = r.response.candidates?.[0]?.groundingMetadata;
+  const sources = (meta?.groundingChunks ?? []).flatMap((c) => (c.web?.uri ? [{ title: c.web.title ?? c.web.uri, uri: c.web.uri }] : [])).slice(0, 3);
+  return { perItem, sources, source: sourceOf(r.response), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent };
 }
 
 /** A cloud failure in words the owner can act on; the SDK's own message is long and technical. */

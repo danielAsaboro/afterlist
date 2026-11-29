@@ -1,15 +1,16 @@
 import '@fontsource/atkinson-hyperlegible-next/400.css';
 import '@fontsource/atkinson-hyperlegible-next/700.css';
 import './style.css';
-import { availability, cloudConfigured, cloudScan, deviceScan, identifyItem, initializeDeviceModel, parseLine, readLabel, searchShops, cloudError, type Availability, type Candidate, type Identified } from './firebase';
+import { availability, cloudConfigured, cloudScan, deviceScan, identifyItem, initializeDeviceModel, parseLine, readLabel, searchShops, suggestPrices, cloudError, type Availability, type Candidate, type Identified } from './firebase';
 import { CloudConsent, scanGated } from './cloudscan';
-import { combine, itemKey, lineTotal, mergeItems, parseShared, policy, toCsv, toShared, unitPrice, type Item, type Photo, type Seen } from './inventory';
+import { acceptSuggested, combine, itemKey, lineTotal, mergeItems, parseShared, policy, toCsv, toShared, unitPrice, type Item, type Photo, type Seen } from './inventory';
 import { pairKey } from './group';
 import { cropToJpeg, imageFileToJpeg, videoFrames } from './media';
 import { ROOMS, isKind, type Room } from './vocab';
 import { load, save } from './store';
 import { icon, type IconName } from './icons';
 import { labelFrom, parseQuery, searchItems, shopWords } from './search';
+import { batchWords, needsPrice, priceBatches, priceWords, type PriceBatch } from './prices';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 type Kid = Node | string | null | false | undefined;
@@ -527,6 +528,121 @@ $('crop-send').addEventListener('click', async () => {
   }
 });
 
+// ---------- price suggestions: words only, cloud with search, the owner accepts each ----------
+/** Items whose words are out right now. */
+const priceAsking = new Set<string>();
+/** Google Search suggestion markup per item, shown with its suggestion (Google requires it with grounded results). */
+const suggestHtml = new Map<string, string>();
+const quoteWords = (b: PriceBatch) => b.items.map(priceWords).join('; ');
+
+/** One call per batch, one after another; each item gets a suggestion, or a blank price with a retry. */
+async function runSuggest(batches: PriceBatch[]): Promise<{ found: number; failed: number; html?: string; error?: string }> {
+  let found = 0, failed = 0, html: string | undefined, error: string | undefined;
+  for (const b of batches) {
+    for (const it of b.items) { priceAsking.add(it.key); eachCopy(it.key, (i) => (i.suggestError = undefined)); }
+    render();
+    try {
+      const r = await suggestPrices(b, (n) => { sent.push({ what: `Item words, to suggest prices: “${quoteWords(b)}”`, bytes: n }); persist(); });
+      html ??= r.searchHtml;
+      b.items.forEach((it, n) => {
+        const c = r.perItem[n];
+        if (c) { found++; if (r.searchHtml) suggestHtml.set(it.key, r.searchHtml); }
+        else failed++;
+        eachCopy(it.key, (i) => {
+          if (c) i.suggested = { ...c, sources: r.sources, source: r.source, bytesSent: Math.round(r.bytesSent / b.items.length) };
+          else i.suggestError = 'No price found on the web';
+        });
+      });
+    } catch (e) {
+      error = cloudError(e);
+      failed += b.items.length;
+      for (const it of b.items) eachCopy(it.key, (i) => (i.suggestError = error));
+    } finally {
+      for (const it of b.items) priceAsking.delete(it.key);
+      render();
+    }
+  }
+  announce(`${plural(found, 'price')} suggested${failed ? `, ${failed} without a price` : ''}.${found ? ' Accept, edit or skip each one.' : ''}`);
+  return { found, failed, html, error };
+}
+
+const suggestOne = (it: Item) => void runSuggest([{ room: it.room, items: [it] }]);
+
+const pricesDlg = $<HTMLDialogElement>('prices-dlg');
+let pricesBatches: PriceBatch[] = [];
+function openPrices(its: Item[]) {
+  pricesBatches = priceBatches(its);
+  if (!pricesBatches.length) return;
+  const n = pricesBatches.reduce((s, b) => s + b.items.length, 0);
+  $('prices-words').replaceChildren(...pricesBatches.flatMap((b, k) => [
+    pricesBatches[k - 1]?.room === b.room ? null : el('li', { className: 'room' }, cap(b.room)),
+    ...b.items.map((it) => el('li', {}, `“${priceWords(it)}”`)),
+  ].filter((x): x is HTMLLIElement => !!x)));
+  const size = pricesBatches.reduce((s, b) => s + new Blob([batchWords(b)]).size, 0);
+  $('prices-calls').textContent = `${plural(n, 'item')} · ${plural(pricesBatches.length, 'request')} (one per room) · about ${bytes(size)}`;
+  $('prices-result').textContent = '';
+  $('prices-search').replaceChildren();
+  $('prices-send').hidden = false;
+  pricesDlg.showModal();
+}
+$('prices-send').addEventListener('click', async () => {
+  const btn = $('prices-send');
+  if (btn.getAttribute('aria-disabled') === 'true' || !pricesBatches.length) return;
+  btn.setAttribute('aria-disabled', 'true');
+  $('prices-result').textContent = 'Asking the web for prices…';
+  try {
+    const r = await runSuggest(pricesBatches);
+    pricesBatches = [];
+    btn.hidden = true;
+    $('prices-result').textContent = `${plural(r.found, 'price')} suggested${r.failed ? `, ${r.failed} left blank` : ''}${r.error ? ` (${r.error})` : ''}.${r.found ? ' Accept, edit or skip each one on its card.' : ' Try again from any card.'}`;
+    if (r.html) {
+      const host = el('div');
+      host.attachShadow({ mode: 'open' }).innerHTML = r.html;
+      $('prices-search').replaceChildren(host);
+    }
+  } finally {
+    btn.removeAttribute('aria-disabled');
+  }
+});
+
+/** Under a kept item with no price: ask (showing the words), wait, a suggestion to accept, edit or skip, or a retry. */
+function suggestStrip(it: Item, name: string): HTMLElement | null {
+  if (it.decision !== 'keep' || unitPrice(it) !== undefined || !cloudConfigured) return null;
+  const words = priceWords(it);
+  if (priceAsking.has(it.key)) return attrs(el('div', { className: 'suggest' }, el('span', { className: 'muted' }, `Asking the web for a price for “${words}”…`)), { role: 'status' });
+  const s = it.suggested;
+  if (s) {
+    const nm = [s.make, s.model].filter(Boolean).join(' ') || name;
+    const accept = button('Accept', () => { eachCopy(it.key, (i) => { i.price = acceptSuggested(s); i.suggested = undefined; }); suggestHtml.delete(it.key); announce(`${name}: ${usd(s.usd)} accepted`); render(); }, 'primary', `accept:${it.key}`);
+    const edit = button('Edit', () => {
+      eachCopy(it.key, (i) => { i.price = acceptSuggested(s); i.manualUsd = s.usd; i.suggested = undefined; });
+      suggestHtml.delete(it.key);
+      render();
+      const f = [...document.querySelectorAll<HTMLInputElement>('[data-k]')].find((e) => e.dataset.k === `price:${it.key}`);
+      f?.focus(); f?.select();
+    }, '', `edit:${it.key}`);
+    const skip = button('Skip', () => { eachCopy(it.key, (i) => (i.suggested = undefined)); suggestHtml.delete(it.key); announce(`${name}: suggestion skipped`); render(); }, 'quiet', `skip:${it.key}`);
+    accept.setAttribute('aria-label', `Accept ${nm}, ${usd(s.usd)}, for ${name}`);
+    edit.setAttribute('aria-label', `Edit the suggested price for ${name}`);
+    skip.setAttribute('aria-label', `Skip the suggested price for ${name}`);
+    let search: HTMLElement | null = null;
+    const html = suggestHtml.get(it.key);
+    if (html) { search = el('div'); search.attachShadow({ mode: 'open' }).innerHTML = html; }
+    return el('div', { className: 'suggest' },
+      el('div', { className: 'suggest-head' }, tag(s.source), el('span', { className: 'match suggested' }, 'Suggestion'),
+        s.url ? el('a', { href: s.url, target: '_blank', rel: 'noopener noreferrer' }, nm) : el('strong', {}, nm),
+        el('span', { className: 'suggest-usd' }, usd(s.usd))),
+      s.why ? el('span', { className: 'muted' }, s.why) : null,
+      el('div', { className: 'suggest-actions' }, accept, edit, skip), search);
+  }
+  const ask = button(withIcon('cloud', it.suggestError ? 'Try again' : 'Suggest a price'), () => suggestOne(it), it.suggestError ? '' : 'quiet', `suggest:${it.key}`);
+  ask.setAttribute('aria-label', `${it.suggestError ? 'Try again: suggest' : 'Suggest'} a price for ${name}. Sends only: ${words}`);
+  return el('div', { className: 'suggest' },
+    it.suggestError ? el('span', { className: 'error' }, `No price yet: ${it.suggestError}`) : null,
+    el('span', {}, 'Only these words leave your device: ', el('span', { className: 'words' }, `“${words}”`)),
+    el('div', { className: 'suggest-actions' }, ask));
+}
+
 // ---------- export, share, delete ----------
 function download(name: string, type: string, text: string) {
   const a = el('a', { href: URL.createObjectURL(new Blob([text], { type })), download: name });
@@ -757,7 +873,10 @@ function itemsView(room?: Room): View {
     const its = query.trim() ? searchItems(query, inRoom).map((h) => h.item) : inRoom;
     const pending = its.filter((i) => i.decision === 'pending');
     const keepAll = pending.length ? button('Keep all', () => { for (const it of pending) eachCopy(it.key, (i) => (i.decision = 'keep')); render(); }, 'toggle', 'keep-all') : null;
-    meta.replaceChildren(el('span', { className: 'muted' }, `${plural(its.length, 'item')} · ${its.filter((i) => i.decision === 'keep').length} kept`), keepAll ?? '');
+    const unpriced = cloudConfigured ? its.filter(needsPrice).length : 0;
+    const suggestAll = unpriced ? button(withIcon('cloud', `Suggest prices (${unpriced})`), () => openPrices(its), 'toggle', 'suggest-all') : null;
+    suggestAll?.setAttribute('aria-label', `Suggest prices for ${plural(unpriced, 'kept item')} without a price. Shows the words first.`);
+    meta.replaceChildren(el('span', { className: 'muted' }, `${plural(its.length, 'item')} · ${its.filter((i) => i.decision === 'keep').length} kept`), keepAll ?? '', suggestAll ?? '');
     count.textContent = matchText(its.length);
     announceMatches(its.length);
     if (!inRoom.length) return body.replaceChildren(el('div', { className: 'card empty' }, el('strong', {}, 'Nothing listed yet'), button(withIcon('pen', 'Add from memory'), openSay, 'primary')), ...(query.trim() ? [shopsButton() ?? ''] : []));
@@ -809,7 +928,7 @@ function itemCard(it: Item) {
       el('div', {}, el('strong', { className: 'item-name' }, it.count > 1 ? `${name} ×${it.count}` : name), el('span', { className: 'muted' }, query.trim() ? `${cap(it.room)} · ${evidence}` : evidence)),
       unitPrice(it) !== undefined ? el('strong', { className: 'line-total' }, usd(lineTotal(it))) : null),
     el('div', { className: 'item-actions' }, toggle('Keep', 'keep'), toggle('Not ours', 'reject')),
-    priceRow, source, objects, ask ? sameOne(name, ask.a, ask.b) : null);
+    priceRow, suggestStrip(it, name), source, objects, ask ? sameOne(name, ask.a, ask.b) : null);
 }
 
 /** A crop of where something was seen, drawn on this device. */

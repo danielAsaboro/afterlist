@@ -51,12 +51,30 @@ func parseCandidates(_ text: String) -> [Candidate] {
     guard let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}"), a < b,
           let obj = try? JSONSerialization.jsonObject(with: Data(text[a...b].utf8)) as? [String: Any],
           let list = obj["candidates"] as? [[String: Any]] else { return [] }
-    return list.compactMap { c -> Candidate? in
-        guard let usd = (c["usd"] as? NSNumber)?.doubleValue, usd > 0 else { return nil }
-        let url = c["url"] as? String ?? ""
-        func str(_ k: String) -> String { (c[k] as? String ?? "").trimmingCharacters(in: .whitespaces) }
-        return Candidate(make: str("make"), model: str("model"), usd: usd.rounded(), url: url.hasPrefix("http://") || url.hasPrefix("https://") ? url : "", why: str("why"))
-    }.prefix(3).map { $0 }
+    return list.compactMap(cleanCandidate).prefix(3).map { $0 }
+}
+
+/// One candidate from model JSON: a positive price, trimmed text, and a link only if it is http(s).
+func cleanCandidate(_ c: [String: Any]) -> Candidate? {
+    guard let usd = (c["usd"] as? NSNumber)?.doubleValue, usd > 0 else { return nil }
+    let url = c["url"] as? String ?? ""
+    func str(_ k: String) -> String { (c[k] as? String ?? "").trimmingCharacters(in: .whitespaces) }
+    return Candidate(make: str("make"), model: str("model"), usd: usd.rounded(), url: url.hasPrefix("http://") || url.hasPrefix("https://") ? url : "", why: str("why"))
+}
+
+/// A price the web suggested from words only. Counted nowhere until the owner accepts it. Same fields as web and Android.
+struct Suggested: Codable, Sendable, Equatable {
+    var make: String
+    var model: String
+    var usd: Double
+    var url: String
+    var why: String
+    var sources: [Price.Link]
+    var source: Source
+    var bytesSent: Int
+    var name: String { [make, model].filter { !$0.isEmpty }.joined(separator: " ") }
+    /// Accepted, it becomes a comparable price: the owner never said it is the exact product.
+    var accepted: Price { Price(make: make, model: model, usd: usd, sources: sources, source: source, bytesSent: bytesSent, match: .close, url: url.isEmpty ? nil : url, why: why.isEmpty ? nil : why) }
 }
 
 struct Item: Codable, Identifiable, Sendable {
@@ -74,6 +92,10 @@ struct Item: Codable, Identifiable, Sendable {
     var price: Price?
     var manualUsd: Double?
     var origin: Origin = .photo
+    /// A words-only web suggestion waiting for the owner to accept, edit or skip.
+    var suggested: Suggested? = nil
+    /// Why the last suggestion failed; the price stays blank with a retry.
+    var suggestError: String? = nil
     /// One entry per real object told apart across photos, best view first.
     var objects: [[Seen]]? = nil
     var unsure: [Unsure]? = nil
@@ -122,6 +144,7 @@ func mergeItems(_ photos: [Photo], _ previous: [Item], answers: [String: Bool] =
     for old in previous {
         if var now = byKey[old.key] {
             now.decision = old.decision; now.price = old.price; now.manualUsd = old.manualUsd
+            now.suggested = old.suggested; now.suggestError = old.suggestError
             byKey[old.key] = now
         } else if old.origin == .spoken {
             byKey[old.key] = old; order.append(old.key)
@@ -181,6 +204,7 @@ func sharedList(_ items: [Item], device: String) -> SharedList {
     SharedList(device: device, items: items.filter { $0.decision != .reject }.map {
         var i = $0
         i.photoIds = i.photoIds.map { "\(device):\($0)" }
+        i.suggested = nil; i.suggestError = nil
         if i.devices.isEmpty { i.devices = [device] }
         return i
     })

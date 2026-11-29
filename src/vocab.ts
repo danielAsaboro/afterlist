@@ -10,6 +10,12 @@ export const KINDS = [
   'floor lamp', 'ceiling or wall light', 'rug', 'curtains', 'framed art', 'mirror', 'vase', 'potted plant', 'books',
   'clock', 'piano', 'guitar', 'bicycle', 'cushions or throws', 'bedding', 'towels', 'shoes', 'clothes or bags',
   'toys', 'air conditioner or heater',
+  // Personal belongings
+  'jewelry', 'watch', 'phone', 'tablet', 'glasses or sunglasses', 'perfume or cosmetics', 'hair dryer or straightener',
+  'luggage',
+  // Household, hobby and outdoor
+  'vacuum cleaner', 'iron', 'sewing machine', 'cookware', 'dishes or glassware', 'cutlery', 'tools', 'lawn mower',
+  'barbecue grill', 'sports equipment', 'musical instrument', 'stroller or pram', 'ornaments or collectibles',
 ] as const;
 export type Kind = (typeof KINDS)[number];
 
@@ -36,6 +42,25 @@ export const KIND_ALIASES: Record<string, readonly Kind[]> = {
   sneakers: ['shoes'], boots: ['shoes'], trainers: ['shoes'],
   clothes: ['clothes or bags'], shirt: ['clothes or bags'], jacket: ['clothes or bags'], coat: ['clothes or bags'], dress: ['clothes or bags'], bag: ['clothes or bags'], handbag: ['clothes or bags'],
   heater: ['air conditioner or heater'], ac: ['air conditioner or heater'], fan: ['air conditioner or heater'],
+  // Keys are stems (search.ts `stem`): "earrings" → "earring", "glasses" → "glass", "knives" → "knive".
+  jewellery: ['jewelry'], ring: ['jewelry'], necklace: ['jewelry'], bracelet: ['jewelry'], earring: ['jewelry'], pendant: ['jewelry'], brooch: ['jewelry'], diamond: ['jewelry'],
+  wristwatch: ['watch'], smartwatch: ['watch'], rolex: ['watch'],
+  iphone: ['phone'], smartphone: ['phone'], mobile: ['phone'], cellphone: ['phone'],
+  ipad: ['tablet'], kindle: ['tablet'], ereader: ['tablet'],
+  glass: ['glasses or sunglasses', 'dishes or glassware'], spectacle: ['glasses or sunglasses'], sunglass: ['glasses or sunglasses'], eyeglass: ['glasses or sunglasses'],
+  perfume: ['perfume or cosmetics'], cologne: ['perfume or cosmetics'], fragrance: ['perfume or cosmetics'], makeup: ['perfume or cosmetics'], cosmetic: ['perfume or cosmetics'], skincare: ['perfume or cosmetics'],
+  hairdryer: ['hair dryer or straightener'], straightener: ['hair dryer or straightener'], curler: ['hair dryer or straightener'], dryer: ['washing machine', 'hair dryer or straightener'],
+  suitcase: ['luggage'], backpack: ['clothes or bags'],
+  vacuum: ['vacuum cleaner'], hoover: ['vacuum cleaner'], sewing: ['sewing machine'],
+  pot: ['cookware'], pan: ['cookware'], saucepan: ['cookware'], wok: ['cookware'], skillet: ['cookware'],
+  plate: ['dishes or glassware'], bowl: ['dishes or glassware'], mug: ['dishes or glassware'], crockery: ['dishes or glassware'], china: ['dishes or glassware'], dish: ['dishes or glassware'], glassware: ['dishes or glassware'], dinnerware: ['dishes or glassware'],
+  knife: ['cutlery'], knive: ['cutlery'], fork: ['cutlery'], spoon: ['cutlery'], silverware: ['cutlery'], flatware: ['cutlery'],
+  tool: ['tools'], drill: ['tools'], saw: ['tools'], toolbox: ['tools'], mower: ['lawn mower'],
+  bbq: ['barbecue grill'], barbecue: ['barbecue grill'], grill: ['barbecue grill'],
+  golf: ['sports equipment'], racket: ['sports equipment'], racquet: ['sports equipment'], weight: ['sports equipment'], dumbbell: ['sports equipment'], treadmill: ['sports equipment'], ski: ['sports equipment'], surfboard: ['sports equipment'], skateboard: ['sports equipment'],
+  violin: ['musical instrument'], drum: ['musical instrument'], trumpet: ['musical instrument'], saxophone: ['musical instrument'], flute: ['musical instrument'], cello: ['musical instrument'], ukulele: ['musical instrument'], instrument: ['musical instrument'],
+  stroller: ['stroller or pram'], pram: ['stroller or pram'], buggy: ['stroller or pram'], pushchair: ['stroller or pram'],
+  ornament: ['ornaments or collectibles'], figurine: ['ornaments or collectibles'], collectible: ['ornaments or collectibles'], sculpture: ['ornaments or collectibles'], statue: ['ornaments or collectibles'], trophy: ['ornaments or collectibles'],
 };
 
 /** Everyday words for a room, for search. */

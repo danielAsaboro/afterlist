@@ -87,6 +87,23 @@
       </form>
     </dialog>
 
+    <dialog id="prices-dlg" class="sheet" aria-labelledby="prices-title" aria-describedby="prices-what">
+      <form method="dialog" class="say find">
+        <div class="section-bar">
+          <h2 id="prices-title">Suggest prices from the web</h2>
+          <button value="cancel">Close</button>
+        </div>
+        <div id="prices-what" class="find-what">
+          <p>Only these words leave your device, to Google Search (Firebase AI Logic, Gemini). No photos.</p>
+          <ul id="prices-words" class="prices-words"></ul>
+          <p id="prices-calls" class="muted"></p>
+        </div>
+        <button type="button" id="prices-send" class="primary">Suggest prices</button>
+        <p id="prices-result" role="status"></p>
+        <div id="prices-search"></div>
+      </form>
+    </dialog>
+
     <dialog id="link" aria-labelledby="link-title">
       <div class="link">
         <div class="section-bar">

@@ -49,6 +49,10 @@ export interface Item {
   confirmed: boolean;
   decision: 'pending' | 'keep' | 'reject';
   price?: Price;
+  /** A price the web suggested from words only. Not counted anywhere until the owner accepts it (it then becomes [price]). */
+  suggested?: Suggested;
+  /** Why the last suggestion failed; the price stays blank with a retry. */
+  suggestError?: string;
   manualUsd?: number;
   origin: 'photo' | 'spoken' | 'shared';
   /** One entry per real object told apart across photos; each lists where it was seen, best view first. */
@@ -56,6 +60,12 @@ export interface Item {
   /** Two views that may be the same object; the owner settles it. */
   unsure?: { a: Seen; b: Seen; sim: number }[];
 }
+
+/** One suggested replacement from a words-only web search, with where it came from. */
+export interface Suggested { make: string; model: string; usd: number; url: string; why: string; sources: { title: string; uri: string }[]; source: Source; bytesSent: number }
+
+/** An accepted suggestion becomes a comparable price: the owner never said it is the exact product. */
+export const acceptSuggested = (s: Suggested): Price => ({ make: s.make, model: s.model, usd: s.usd, sources: s.sources, source: s.source, bytesSent: s.bytesSent, match: 'close', url: s.url || undefined, why: s.why || undefined });
 
 export const itemKey = (room: string, kind: string, label?: string) => `${room}|${kind}|${label ?? ''}`.toLowerCase();
 
@@ -106,6 +116,8 @@ export function mergeItems(photos: Photo[], previous: Item[], answers: Record<st
     if (now) {
       now.decision = old.decision;
       now.price = old.price;
+      now.suggested = old.suggested;
+      now.suggestError = old.suggestError;
       now.manualUsd = old.manualUsd;
     } else if (old.origin === 'spoken') {
       byKey.set(old.key, old);
@@ -118,7 +130,7 @@ export function mergeItems(photos: Photo[], previous: Item[], answers: Record<st
 export interface SharedList { app: 'afterlist'; version: 1; device: string; items: Item[] }
 
 export function toShared(items: Item[], device: string): SharedList {
-  return { app: 'afterlist', version: 1, device, items: items.filter((i) => i.decision !== 'reject').map((i) => ({ ...i, photoIds: i.photoIds.map((id) => `${device}:${id}`), devices: i.devices.length ? i.devices : [device] })) };
+  return { app: 'afterlist', version: 1, device, items: items.filter((i) => i.decision !== 'reject').map(({ suggested: _s, suggestError: _e, ...i }) => ({ ...i, photoIds: i.photoIds.map((id) => `${device}:${id}`), devices: i.devices.length ? i.devices : [device] })) };
 }
 
 export function parseShared(json: string): SharedList {
@@ -205,10 +217,13 @@ export function parseCandidates(text: string): Candidate[] {
   if (a < 0 || b < a) return [];
   let json: { candidates?: Partial<Candidate>[] };
   try { json = JSON.parse(text.slice(a, b + 1)); } catch { return []; }
-  return (Array.isArray(json.candidates) ? json.candidates : [])
-    .filter((c) => typeof c?.usd === 'number' && c.usd > 0)
-    .map((c) => ({ make: String(c.make ?? '').trim(), model: String(c.model ?? '').trim(), usd: Math.round(c.usd!), url: /^https?:\/\//.test(String(c.url ?? '')) ? String(c.url) : '', why: String(c.why ?? '').trim() }))
-    .slice(0, 3);
+  return (Array.isArray(json.candidates) ? json.candidates : []).flatMap((c) => cleanCandidate(c) ?? []).slice(0, 3);
+}
+
+/** One candidate from model JSON: a positive price, trimmed text, and a link only if it is http(s). */
+export function cleanCandidate(c: Partial<Candidate> | undefined): Candidate | undefined {
+  if (typeof c?.usd !== 'number' || !(c.usd > 0)) return undefined;
+  return { make: String(c.make ?? '').trim(), model: String(c.model ?? '').trim(), usd: Math.round(c.usd), url: /^https?:\/\//.test(String(c.url ?? '')) ? String(c.url) : '', why: String(c.why ?? '').trim() };
 }
 
 /** Printed text read on the device: trimmed of quotes, and dropped unless it has at least two letters or digits. */

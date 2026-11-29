@@ -38,13 +38,22 @@ fun parseCandidates(text: String): List<Candidate> {
     val a = text.indexOf('{'); val b = text.lastIndexOf('}')
     if (a < 0 || b < a) return emptyList()
     val list = runCatching { org.json.JSONObject(text.substring(a, b + 1)).optJSONArray("candidates") }.getOrNull() ?: return emptyList()
-    return (0 until list.length()).mapNotNull { i ->
-        val c = list.optJSONObject(i) ?: return@mapNotNull null
-        val usd = c.optDouble("usd", 0.0)
-        if (usd.isNaN() || usd <= 0) return@mapNotNull null
-        val url = c.optString("url")
-        Candidate(c.optString("make").trim(), c.optString("model").trim(), Math.round(usd).toDouble(), if (url.startsWith("http://") || url.startsWith("https://")) url else "", c.optString("why").trim())
-    }.take(3)
+    return (0 until list.length()).mapNotNull { i -> cleanCandidate(list.optJSONObject(i)) }.take(3)
+}
+
+/** One candidate from model JSON: a positive price, trimmed text, and a link only if it is http(s). */
+fun cleanCandidate(c: org.json.JSONObject?): Candidate? {
+    c ?: return null
+    val usd = c.optDouble("usd", 0.0)
+    if (usd.isNaN() || usd <= 0) return null
+    val url = c.optString("url")
+    return Candidate(c.optString("make").trim(), c.optString("model").trim(), Math.round(usd).toDouble(), if (url.startsWith("http://") || url.startsWith("https://")) url else "", c.optString("why").trim())
+}
+
+/** A price the web suggested from words only. Counted nowhere until the owner accepts it. Same fields as web and iOS. */
+data class Suggested(val make: String, val model: String, val usd: Double, val url: String, val why: String, val sources: List<Link>, val source: Source, val bytesSent: Int) {
+    /** Accepted, it becomes a comparable price: the owner never said it is the exact product. */
+    fun accepted() = Price(make, model, usd, sources, source, bytesSent, "close", url.ifBlank { null }, why.ifBlank { null })
 }
 
 data class Item(
@@ -58,6 +67,10 @@ data class Item(
     val decision: String = "pending", // pending | keep | reject
     val price: Price? = null,
     val manualUsd: Double? = null,
+    /** A words-only web suggestion waiting for the owner to accept, edit or skip. */
+    val suggested: Suggested? = null,
+    /** Why the last suggestion failed; the price stays blank with a retry. */
+    val suggestError: String? = null,
     val origin: String = "photo", // photo | spoken
     /** One entry per real object told apart across photos, best view first. */
     val objects: List<List<Seen>> = emptyList(),
@@ -102,7 +115,7 @@ fun mergeItems(photos: List<Photo>, previous: List<Item>, answers: Map<String, B
     }
     for (old in previous) {
         val now = byKey[old.key]
-        if (now != null) byKey[old.key] = now.copy(decision = old.decision, price = old.price, manualUsd = old.manualUsd)
+        if (now != null) byKey[old.key] = now.copy(decision = old.decision, price = old.price, manualUsd = old.manualUsd, suggested = old.suggested, suggestError = old.suggestError)
         else if (old.origin == "spoken") byKey[old.key] = old
     }
     return byKey.values.sortedWith(compareBy({ it.room }, { it.kind }))
@@ -140,5 +153,5 @@ data class SharedList(val app: String = "afterlist", val version: Int = 1, val d
 
 fun toShared(items: List<Item>, device: String) = SharedList(
     device = device,
-    items = items.filter { it.decision != "reject" }.map { it.copy(photoIds = it.photoIds.map { id -> "$device:$id" }, devices = it.devices.ifEmpty { listOf(device) }) },
+    items = items.filter { it.decision != "reject" }.map { it.copy(suggested = null, suggestError = null, photoIds = it.photoIds.map { id -> "$device:$id" }, devices = it.devices.ifEmpty { listOf(device) }) },
 )

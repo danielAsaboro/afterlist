@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Afterlist mark: house outline holding a ticked list (ios/AppIcon.svg, 1024 units scaled 0.072), centred inside the 66dp safe zone. Also the monochrome layer. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.072" android:scaleY="0.072" android:translateX="17.136" android:translateY="16.992">
+        <path android:pathData="M232,470 L512,232 L792,470" android:strokeColor="#FFFFFFFF" android:strokeWidth="56"
+            android:strokeLineCap="round" android:strokeLineJoin="round" />
+        <path android:pathData="M300,420 V770 Q300,800 330,800 H694 Q724,800 724,770 V420" android:strokeColor="#FFFFFFFF" android:strokeWidth="48"
+            android:strokeLineCap="round" android:strokeLineJoin="round" />
+        <path android:pathData="M372,528 L404,560 L460,500" android:strokeColor="#FFFFFFFF" android:strokeWidth="40"
+            android:strokeLineCap="round" android:strokeLineJoin="round" />
+        <path android:pathData="M508,530 H652" android:strokeColor="#FFFFFFFF" android:strokeWidth="40" android:strokeLineCap="round" />
+        <path android:pathData="M372,626 H652" android:strokeColor="#FFFFFFFF" android:strokeWidth="40" android:strokeLineCap="round" />
+        <path android:pathData="M372,714 H572" android:strokeColor="#FFFFFFFF" android:strokeWidth="40" android:strokeLineCap="round" />
+    </group>
+</vector>

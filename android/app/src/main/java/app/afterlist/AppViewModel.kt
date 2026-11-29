@@ -228,6 +228,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return name
     }
 
+    /** Items whose words are out right now. */
+    var priceAsking by mutableStateOf(setOf<String>()); private set
+
+    /**
+     * One call per batch, one after another; each item gets a suggestion to accept, edit or skip, or a blank price with a retry.
+     * Returns how many got a suggestion, how many didn't, and the last error in the owner's words.
+     */
+    suspend fun suggest(batches: List<PriceBatch>): Triple<Int, Int, String?> {
+        var found = 0; var failed = 0; var error: String? = null
+        for (b in batches) {
+            val keys = b.items.map { it.key }.toSet()
+            priceAsking = priceAsking + keys
+            items = items.map { if (it.key in keys) it.copy(suggestError = null) else it }
+            try {
+                val r = Ai.suggestPrices(b) { n -> sent = sent + Sent("Item words, to suggest prices: “${b.items.joinToString("; ", transform = ::priceWords)}”", n); save() }
+                // suggestPrices is ONLY_IN_CLOUD, so a response that doesn't report where it ran can only be the cloud (as in chooseShop).
+                val share = r.bytesSent / b.items.size
+                b.items.forEachIndexed { n, it ->
+                    val c = r.perItem[n]
+                    if (c != null) found++ else failed++
+                    update(it.key) { i -> if (c != null) i.copy(suggested = Suggested(c.make, c.model, c.usd, c.url, c.why, r.sources, r.source ?: Source.IN_CLOUD, share)) else i.copy(suggestError = "No price found on the web") }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = cloudError(e); failed += b.items.size
+                items = items.map { if (it.key in keys) it.copy(suggestError = error) else it }; save()
+            } finally {
+                priceAsking = priceAsking - keys
+            }
+        }
+        return Triple(found, failed, error)
+    }
+
+    /** Keep's one-tap ask for a single item; runs on the view model so scrolling the card away doesn't cancel it. */
+    fun suggestOne(it: Item) { viewModelScope.launch { suggest(listOf(PriceBatch(it.room, listOf(it)))) } }
+
+    fun acceptSuggestion(key: String) = update(key) { i -> i.suggested?.let { i.copy(price = it.accepted(), suggested = null) } ?: i }
+    /** Accept the source, and put its price in the owner's own field to change. */
+    fun editSuggestion(key: String) = update(key) { i -> i.suggested?.let { i.copy(price = it.accepted(), manualUsd = it.usd, suggested = null) } ?: i }
+    fun skipSuggestion(key: String) = update(key) { i -> i.copy(suggested = null) }
+
     fun policyResult() = policy(items, limit, californiaTotalLoss)
 
     fun sharedFile(): File = File(getApplication<Application>().cacheDir, "afterlist-items.json").apply { writeText(Gson().toJson(toShared(items, device))) }

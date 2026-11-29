@@ -246,6 +246,49 @@ final class AppModel {
         return name
     }
 
+    // MARK: price suggestions (words only, cloud with search; the owner accepts, edits or skips each)
+    /// Items whose words are out right now.
+    var priceAsking: Set<String> = []
+
+    /// One call per batch, one after another; each item gets a suggestion, or a blank price with a retry.
+    @discardableResult
+    func suggest(_ batches: [Prices.Batch]) async -> (found: Int, failed: Int, error: String?) {
+        var found = 0, failed = 0, error: String?
+        for b in batches {
+            let keys = Set(b.items.map(\.key))
+            priceAsking.formUnion(keys)
+            for k in keys { update(k) { $0.suggestError = nil } }
+            let quoted = b.items.map(Prices.words).joined(separator: "; ")
+            do {
+                let r = try await Cloud.suggestPrices(b) { [weak self] n in
+                    self?.sent.append(SentEntry(what: "Item words, to suggest prices: “\(quoted)”", bytes: n))
+                    self?.save()
+                }
+                let share = r.bytesSent / max(1, b.items.count)
+                for (n, it) in b.items.enumerated() {
+                    if let c = r.perItem[n] {
+                        found += 1
+                        update(it.key) { $0.suggested = Suggested(make: c.make, model: c.model, usd: c.usd, url: c.url, why: c.why, sources: r.sources, source: r.source, bytesSent: share) }
+                    } else {
+                        failed += 1
+                        update(it.key) { $0.suggestError = "No price found on the web" }
+                    }
+                }
+            } catch let e {
+                let msg = Cloud.friendly(e)
+                error = msg; failed += b.items.count
+                for k in keys { update(k) { $0.suggestError = msg } }
+            }
+            priceAsking.subtract(keys)
+        }
+        return (found, failed, error)
+    }
+
+    func acceptSuggestion(_ key: String) { update(key) { if let s = $0.suggested { $0.price = s.accepted; $0.suggested = nil } } }
+    /// Accept the source, and put its price in the owner's own field to change.
+    func editSuggestion(_ key: String) { update(key) { if let s = $0.suggested { $0.price = s.accepted; $0.manualUsd = s.usd; $0.suggested = nil } } }
+    func skipSuggestion(_ key: String) { update(key) { $0.suggested = nil } }
+
     var policyResult: Policy { policy(view, limit: limit, californiaTotalLoss: californiaTotalLoss) }
 
     func sharedURL() -> URL {

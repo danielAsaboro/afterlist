@@ -244,7 +244,7 @@ a.banner, .banner-inner { display: flex; align-items: center; gap: 14px; }
 .pill-select option { color: initial; background: initial; }
 
 /* ---------- Items ---------- */
-.items-meta { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); margin: calc(-1 * var(--s2)) 0 var(--s4); }
+.items-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s3); margin: calc(-1 * var(--s2)) 0 var(--s4); }
 .item { padding: var(--s4); display: grid; gap: var(--s3); }
 .item.reject { opacity: 0.55; }
 .item-head { display: flex; justify-content: space-between; gap: var(--s3); }
@@ -389,3 +389,18 @@ dialog.sheet { width: min(520px, 94vw); }
 .find, .find > * { min-width: 0; }
 #find-result, #price-result { overflow-wrap: anywhere; }
 .search-count + .items-meta { margin-top: var(--s3); }
+
+/* Price suggestions: words-only web search, waiting for the owner. */
+.suggest { display: grid; gap: var(--s2); padding: var(--s3); border-radius: 16px; background: var(--soft); font-size: 0.85rem; }
+.suggest .suggest-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.suggest .suggest-head a { color: var(--ink); font-weight: 700; text-decoration: underline; text-decoration-color: var(--cloud); text-underline-offset: 3px; overflow-wrap: anywhere; }
+.suggest .suggest-usd { font-weight: 700; font-variant-numeric: tabular-nums; margin-left: auto; }
+.suggest .words { font-weight: 700; }
+.suggest .suggest-actions { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.suggest .suggest-actions button { min-height: 44px; }
+.suggest .error { color: var(--failed); }
+.match.suggested { border-style: dashed; }
+.prices-words { list-style: none; margin: 0; padding: var(--s3) var(--s4); border-radius: 16px; background: var(--soft); display: grid; gap: 4px; max-height: 40vh; overflow: auto; }
+.prices-words li { font-weight: 700; overflow-wrap: anywhere; }
+.prices-words li.room { font-weight: 400; color: var(--ink-2); font-size: 0.8rem; margin-top: var(--s2); }
+.prices-words li.room:first-child { margin-top: 0; }

@@ -228,6 +228,27 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
         return Identified(candidates, links, bytes, source)
     }
 
+    /** One reply for a room batch: a candidate per item (null where nothing was found), and where the call really ran. */
+    class Suggestions(val perItem: List<Candidate?>, val sources: List<Link>, val bytesSent: Int, val source: Source? = null)
+
+    /** Suggest prices for kept items: ONLY_IN_CLOUD with Google Search. Only each item's name and room leave (batchWords), shown first; no photo. */
+    /** [onSend] hears the bytes once the words have gone out: on a reply, or on a failure after sending (not an App Check refusal). */
+    suspend fun suggestPrices(batch: PriceBatch, onSend: (Int) -> Unit): Suggestions {
+        check(cloudConfigured) { "Cloud is not configured on this build" }
+        val bytes = batchWords(batch).toByteArray(Charsets.UTF_8).size
+        val r = try {
+            identifyModel.generateContent(pricePrompt(batch.items.map(::priceWords)))
+        } catch (e: Exception) {
+            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes)
+            throw e
+        }
+        onSend(bytes)
+        val links = r.candidates.firstOrNull()?.groundingMetadata?.groundingChunks.orEmpty()
+            .mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
+        val source = when (r.inferenceSource) { InferenceSource.ON_DEVICE -> Source.ON_DEVICE; InferenceSource.IN_CLOUD -> Source.IN_CLOUD; else -> null }
+        return Suggestions(parseSuggestions(r.text ?: "", batch.items.size), links, bytes, source)
+    }
+
     /** Printed text on the item (brand, model, a label), read with ML Kit on this phone. "" when none. */
     suspend fun readLabel(crop: Bitmap): String = kotlinx.coroutines.suspendCancellableCoroutine { k ->
         val rec = com.google.mlkit.vision.text.TextRecognition.getClient(com.google.mlkit.vision.text.latin.TextRecognizerOptions.DEFAULT_OPTIONS)

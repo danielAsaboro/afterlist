@@ -7,11 +7,14 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		037E75FD0D743C887FFBAFCA /* Prices.swift in Sources */ = {isa = PBXBuildFile; fileRef = 067262A312FC2FE75583ADA5 /* Prices.swift */; };
 		0704BADFA83B392450ECCFEF /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = 6B6348D9BC02A73CD3FDFF5B /* WebRTC */; };
 		07F12B8D49DFEF93C86F55B2 /* SearchViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEE4E7520C9D0EC4812AABF6 /* SearchViews.swift */; };
 		0A45F511F0B9EEBE36CCE2B6 /* Profile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 443A4875BABAEFAA2C8E5B16 /* Profile.swift */; };
 		1071897BB2931E92EA9F1C25 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 11D168A80BB9734EAA859C1E /* Assets.xcassets */; };
 		145882A042B55C01FCB8248F /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CC5F5C217AD976FAA310006 /* Theme.swift */; };
+		2AAE0DA0ED8C1EAA75E84DBE /* PricesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79ECCC0CF78B1605F7A79B86 /* PricesTests.swift */; };
+		3159DC4CE00881D5A3E2DA5A /* Prices.swift in Sources */ = {isa = PBXBuildFile; fileRef = 067262A312FC2FE75583ADA5 /* Prices.swift */; };
 		40AF99593A760D5B6D7F5884 /* FirebaseAppCheck in Frameworks */ = {isa = PBXBuildFile; productRef = 2B90232B09F7D7250531D06D /* FirebaseAppCheck */; };
 		427421A708FB225F433E3AFB /* Vocab.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFB91BE4279407E99EED4D81 /* Vocab.swift */; };
 		5E1E0EEDC2CA0A1D80EC3FA8 /* FirebaseAILogic in Frameworks */ = {isa = PBXBuildFile; productRef = 4508A7D585E168376AB1FBB9 /* FirebaseAILogic */; };
@@ -41,6 +44,7 @@
 
 /* Begin PBXFileReference section */
 		02D864228FB3C1A15DE24DF8 /* CloudScan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudScan.swift; sourceTree = "<group>"; };
+		067262A312FC2FE75583ADA5 /* Prices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Prices.swift; sourceTree = "<group>"; };
 		11D168A80BB9734EAA859C1E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		175CB19DD11AB7FF8C6FB035 /* Scanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Scanner.swift; sourceTree = "<group>"; };
 		236FA47614EDDAC078A81682 /* LinkPeer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkPeer.swift; sourceTree = "<group>"; };
@@ -52,6 +56,7 @@
 		5B7F89866D15373FD6BB6AB0 /* Signal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Signal.swift; sourceTree = "<group>"; };
 		62F7C9590ADA5CE3BEA60AB7 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		68DA6C8D8E4A99A76FD0218C /* Group.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Group.swift; sourceTree = "<group>"; };
+		79ECCC0CF78B1605F7A79B86 /* PricesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PricesTests.swift; sourceTree = "<group>"; };
 		7CC5F5C217AD976FAA310006 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		85ABAB2909D782E53038B0D1 /* Inventory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Inventory.swift; sourceTree = "<group>"; };
 		8AD073B9C2657E4FC8DE6044 /* AfterlistTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AfterlistTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -97,6 +102,7 @@
 				D3FC2612BE983E8D3F6CC4B5 /* Items.swift */,
 				3450E5C739DFBC3C000B6277 /* Link.swift */,
 				236FA47614EDDAC078A81682 /* LinkPeer.swift */,
+				067262A312FC2FE75583ADA5 /* Prices.swift */,
 				443A4875BABAEFAA2C8E5B16 /* Profile.swift */,
 				175CB19DD11AB7FF8C6FB035 /* Scanner.swift */,
 				48CFD3E525E789E8A8F57731 /* Search.swift */,
@@ -122,6 +128,7 @@
 		9DC3773050D49F61243CF0CD /* AfterlistTests */ = {
 			isa = PBXGroup;
 			children = (
+				79ECCC0CF78B1605F7A79B86 /* PricesTests.swift */,
 				B20D8C0CF475FEFED090D67E /* SearchTests.swift */,
 			);
 			path = AfterlistTests;
@@ -249,6 +256,7 @@
 				81C31E8A4EC147AFAB758BB4 /* Items.swift in Sources */,
 				A7B311991ACBAA79CA10C3E2 /* Link.swift in Sources */,
 				720DB692F181CFBB89F8DAED /* LinkPeer.swift in Sources */,
+				3159DC4CE00881D5A3E2DA5A /* Prices.swift in Sources */,
 				0A45F511F0B9EEBE36CCE2B6 /* Profile.swift in Sources */,
 				9341BC963E1F6F07573287F1 /* Scanner.swift in Sources */,
 				916D63D029D9C285EF329315 /* Search.swift in Sources */,
@@ -267,6 +275,8 @@
 			files = (
 				A1A33B8387851A705749D728 /* Group.swift in Sources */,
 				62B5A2182FB5DE9F7E0D3155 /* Inventory.swift in Sources */,
+				037E75FD0D743C887FFBAFCA /* Prices.swift in Sources */,
+				2AAE0DA0ED8C1EAA75E84DBE /* PricesTests.swift in Sources */,
 				BFF8A793927D20A018B04507 /* Search.swift in Sources */,
 				F9A35359534798AB5A8CB84B /* SearchTests.swift in Sources */,
 				427421A708FB225F433E3AFB /* Vocab.swift in Sources */,

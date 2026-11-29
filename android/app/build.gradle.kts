@@ -26,7 +26,17 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         buildConfigField("String", "CLOUD_MODEL", "\"gemini-3.5-flash-lite\"")
     }
-    buildFeatures { compose = true; buildConfig = true }
+    buildTypes {
+        // One shared App Check debug token for testers' sideloaded debug APKs, from local.properties
+        // (`firebase.appCheckDebugToken`, never committed). The SDK reads R.string.firebase_app_check_debug_token
+        // in debuggable builds only. Revoke the token in the Firebase console when testing ends.
+        getByName("debug") {
+            local.getProperty("firebase.appCheckDebugToken")?.takeIf { it.isNotBlank() }?.let {
+                resValue("string", "firebase_app_check_debug_token", it)
+            }
+        }
+    }
+    buildFeatures { compose = true; buildConfig = true; resValues = true }
     // The detector and embedder models are shared with the web app; the web-only runtime is left out.
     sourceSets.getByName("main").assets.directories.add("../../public/mediapipe")
     androidResources {
@@ -57,6 +67,8 @@ dependencies {
     implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
     implementation("com.google.mediapipe:tasks-vision:1.2.3")
     testImplementation("junit:junit:4.13.2")
+    // Real org.json for JVM tests of reply parsing (android.jar only has stubs).
+    testImplementation("org.json:json:20240303")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test:runner:1.7.0")
 }

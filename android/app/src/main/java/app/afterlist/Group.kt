@@ -29,8 +29,14 @@ val DETECTOR_KINDS = mapOf(
     "bicycle" to listOf("bicycle"),
     "backpack" to listOf("clothes or bags"),
     "handbag" to listOf("clothes or bags"),
-    "suitcase" to listOf("clothes or bags"),
+    "suitcase" to listOf("luggage", "clothes or bags"),
     "teddy bear" to listOf("toys"),
+    "cell phone" to listOf("phone"),
+    "hair drier" to listOf("hair dryer or straightener"),
+    "sports ball" to listOf("sports equipment"), "baseball bat" to listOf("sports equipment"), "baseball glove" to listOf("sports equipment"),
+    "skateboard" to listOf("sports equipment"), "surfboard" to listOf("sports equipment"), "tennis racket" to listOf("sports equipment"),
+    "skis" to listOf("sports equipment"), "snowboard" to listOf("sports equipment"),
+    // Cups, bowls and cutlery are left out, like books: too many to count one by one.
 )
 
 const val SAME = 0.6f

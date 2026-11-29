@@ -44,6 +44,7 @@ import kotlinx.coroutines.withContext
 fun ItemsScreen(vm: AppViewModel, room: String?, back: () -> Unit, onAddLine: () -> Unit) {
     var pricing by remember { mutableStateOf<Item?>(null) }
     var shopping by remember { mutableStateOf<String?>(null) }
+    var suggesting by remember { mutableStateOf<List<PriceBatch>?>(null) }
     val inRoom = if (room == null) vm.items else vm.items.filter { it.room == room }
     val searching = vm.query.isNotBlank()
     // Matched on this phone, against the list only.
@@ -61,6 +62,8 @@ fun ItemsScreen(vm: AppViewModel, room: String?, back: () -> Unit, onAddLine: ()
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
                 Text("${plural(its.size, "item")} · ${its.count { it.decision == "keep" }} kept", fontSize = 14.sp, color = pal.ink2, modifier = Modifier.weight(1f))
                 if (pending.isNotEmpty()) TogglePill("Keep all", false) { pending.forEach { i -> vm.update(i.key) { it.copy(decision = "keep") } } }
+                val unpriced = if (Ai.cloudConfigured) its.count(::needsPrice) else 0
+                if (unpriced > 0) { Spacer(Modifier.width(8.dp)); TogglePill("Suggest prices ($unpriced)", false) { suggesting = priceBatches(its) } }
             }
         }
         if (inRoom.isEmpty()) item {
@@ -84,12 +87,86 @@ fun ItemsScreen(vm: AppViewModel, room: String?, back: () -> Unit, onAddLine: ()
     }
     pricing?.let { PriceDialog(it, vm) { pricing = null } }
     shopping?.let { ShopsSheet(vm, it) { shopping = null } }
+    suggesting?.let { PricesSheet(vm, it) { suggesting = null } }
+}
+
+/** One confirmation for the batch: every word that will leave, room by room, then one call per room. */
+@Composable
+fun PricesSheet(vm: AppViewModel, batches: List<PriceBatch>, onClose: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var status by remember { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
+    var done by remember { mutableStateOf(false) }
+    val n = batches.sumOf { it.items.size }
+    val size = batches.sumOf { batchWords(it).toByteArray().size }
+    AlertDialog(
+        onDismissRequest = { if (!sending) onClose() },
+        containerColor = pal.card,
+        title = { Text("Suggest prices from the web") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Only these words leave your phone, to Google Search (Firebase AI Logic, Gemini). No photos.", fontSize = 14.sp)
+                Column(Modifier.fillMaxWidth().background(pal.soft, RoundedCornerShape(16.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    batches.forEachIndexed { k, b ->
+                        if (batches.getOrNull(k - 1)?.room != b.room) Text(cap(b.room), fontSize = 12.sp, color = pal.ink2, modifier = Modifier.padding(top = if (k == 0) 0.dp else 6.dp))
+                        b.items.forEach { Text("“${priceWords(it)}”", fontWeight = FontWeight.Bold) }
+                    }
+                }
+                Text("${plural(n, "item")} · ${plural(batches.size, "request")} (one per room) · $size bytes", fontSize = 13.sp, color = pal.ink2)
+                if (!done) DarkPill(if (sending) "Asking the web…" else "Suggest prices", Modifier.fillMaxWidth(), enabled = !sending) {
+                    sending = true; status = "Asking the web for prices…"
+                    scope.launch {
+                        val (found, failed, error) = vm.suggest(batches)
+                        status = "${plural(found, "price")} suggested" + (if (failed > 0) ", $failed left blank" else "") + (error?.let { " ($it)" } ?: "") + if (found > 0) ". Accept, edit or skip each one on its card." else ". Try again from any card."
+                        sending = false; done = true
+                    }
+                }
+                if (status.isNotEmpty()) Text(status, fontWeight = FontWeight.Bold)
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose, enabled = !sending) { Text(if (done) "Done" else "Close") } },
+    )
+}
+
+/** Under a kept item with no price: the words and an ask, a wait, a suggestion to accept, edit or skip, or a retry. */
+@Composable
+fun SuggestStrip(it: Item, vm: AppViewModel) {
+    if (it.decision != "keep" || it.unitPrice != null || !Ai.cloudConfigured) return
+    val uri = LocalUriHandler.current
+    val words = priceWords(it)
+    Column(Modifier.fillMaxWidth().background(pal.soft, RoundedCornerShape(16.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val s = it.suggested
+        when {
+            it.key in vm.priceAsking -> Text("Asking the web for a price for “$words”…", fontSize = 13.sp, color = pal.ink2)
+            s != null -> {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SourceTag(s.source)
+                    Text("Suggestion", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.ink2, modifier = Modifier.border(1.dp, pal.rule, RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 2.dp))
+                    val name = listOf(s.make, s.model).filter(String::isNotBlank).joinToString(" ").ifBlank { it.name }
+                    if (s.url.isNotEmpty()) Text(name, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline, modifier = Modifier.weight(1f).clickable { uri.openUri(s.url) })
+                    else Text(name, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text(usd(s.usd), fontWeight = FontWeight.Bold)
+                }
+                if (s.why.isNotEmpty()) Text(s.why, fontSize = 13.sp, color = pal.ink2)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TogglePill("Accept", true) { vm.acceptSuggestion(it.key) }
+                    TogglePill("Edit", false) { vm.editSuggestion(it.key) }
+                    TogglePill("Skip", false) { vm.skipSuggestion(it.key) }
+                }
+            }
+            else -> {
+                it.suggestError?.let { e -> Text("No price yet: $e", fontSize = 13.sp, color = MaterialTheme.colorScheme.error) }
+                Text("Only these words leave your phone: “$words”", fontSize = 13.sp)
+                TogglePill(if (it.suggestError != null) "Try again" else "Suggest a price", false) { vm.suggestOne(it) }
+            }
+        }
+    }
 }
 
 @Composable
 fun ItemRow(it: Item, vm: AppViewModel, showRoom: Boolean = false, onPrice: () -> Unit) {
     val uri = LocalUriHandler.current
-    var manual by remember(it.key) { mutableStateOf(it.manualUsd?.toLong()?.toString() ?: "") }
+    var manual by remember(it.key, it.manualUsd) { mutableStateOf(it.manualUsd?.toLong()?.toString() ?: "") }
     Soft(Modifier.fillMaxWidth().alpha(if (it.decision == "reject") 0.55f else 1f)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row {
@@ -107,6 +184,7 @@ fun ItemRow(it: Item, vm: AppViewModel, showRoom: Boolean = false, onPrice: () -
                 Field(manual, { v -> manual = v.filter(Char::isDigit); vm.update(it.key) { i -> i.copy(manualUsd = manual.toDoubleOrNull()) } }, modifier = Modifier.width(120.dp), placeholder = "$", number = true, prefix = "$")
                 if (it.photoIds.isNotEmpty() && Ai.cloudConfigured) TextButton(onClick = onPrice) { Text(if (it.price == null) "Find model" else "Change", fontWeight = FontWeight.SemiBold) }
             }
+            SuggestStrip(it, vm)
             it.price?.let { p ->
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     SourceTag(p.source)
