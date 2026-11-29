@@ -7,14 +7,16 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		0704BADFA83B392450ECCFEF /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = 6B6348D9BC02A73CD3FDFF5B /* WebRTC */; };
+		0704BADFA83B392450ECCFEF /* FirebaseRemoteConfig in Frameworks */ = {isa = PBXBuildFile; productRef = DEF4791AD6EA54361C936B0A /* FirebaseRemoteConfig */; };
 		07F12B8D49DFEF93C86F55B2 /* SearchViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEE4E7520C9D0EC4812AABF6 /* SearchViews.swift */; };
 		0A45F511F0B9EEBE36CCE2B6 /* Profile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 443A4875BABAEFAA2C8E5B16 /* Profile.swift */; };
 		1071897BB2931E92EA9F1C25 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 11D168A80BB9734EAA859C1E /* Assets.xcassets */; };
 		145882A042B55C01FCB8248F /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CC5F5C217AD976FAA310006 /* Theme.swift */; };
 		309C48C3F0579EEF8D8CDE95 /* LetterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F00BDAFC13D8864E005C266 /* LetterTests.swift */; };
+		340359A5ADE901D918631F0A /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11C5D547224DD9EDFCA6E004 /* Config.swift */; };
 		40AF99593A760D5B6D7F5884 /* FirebaseAppCheck in Frameworks */ = {isa = PBXBuildFile; productRef = 2B90232B09F7D7250531D06D /* FirebaseAppCheck */; };
 		427421A708FB225F433E3AFB /* Vocab.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFB91BE4279407E99EED4D81 /* Vocab.swift */; };
+		42AF07629D7816A2D8EF51AE /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11C5D547224DD9EDFCA6E004 /* Config.swift */; };
 		4EDD32AB94C5679484BC03EE /* Letter.swift in Sources */ = {isa = PBXBuildFile; fileRef = C883B05D8DC2C7A5EB12002A /* Letter.swift */; };
 		5E1E0EEDC2CA0A1D80EC3FA8 /* FirebaseAILogic in Frameworks */ = {isa = PBXBuildFile; productRef = 4508A7D585E168376AB1FBB9 /* FirebaseAILogic */; };
 		62B5A2182FB5DE9F7E0D3155 /* Inventory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85ABAB2909D782E53038B0D1 /* Inventory.swift */; };
@@ -23,6 +25,7 @@
 		720DB692F181CFBB89F8DAED /* LinkPeer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 236FA47614EDDAC078A81682 /* LinkPeer.swift */; };
 		81C31E8A4EC147AFAB758BB4 /* Items.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3FC2612BE983E8D3F6CC4B5 /* Items.swift */; };
 		8B9E932F99570EC3986B39A8 /* Letter.swift in Sources */ = {isa = PBXBuildFile; fileRef = C883B05D8DC2C7A5EB12002A /* Letter.swift */; };
+		8DC5B7DB463D62183791FA61 /* ConfigTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2933745D9856DF9A29266A3 /* ConfigTests.swift */; };
 		916D63D029D9C285EF329315 /* Search.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48CFD3E525E789E8A8F57731 /* Search.swift */; };
 		9341BC963E1F6F07573287F1 /* Scanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 175CB19DD11AB7FF8C6FB035 /* Scanner.swift */; };
 		993B783FB9287C86A15A6EEF /* CloudScan.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02D864228FB3C1A15DE24DF8 /* CloudScan.swift */; };
@@ -35,6 +38,7 @@
 		BFF8A793927D20A018B04507 /* Search.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48CFD3E525E789E8A8F57731 /* Search.swift */; };
 		C6A752DC504DC59D59FE979C /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62F7C9590ADA5CE3BEA60AB7 /* ContentView.swift */; };
 		C849FEFDE5693778DA51E25F /* AfterlistApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C165B4C0C619A7E574203861 /* AfterlistApp.swift */; };
+		DD74CD39526EDF59D4C8962C /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = 6B6348D9BC02A73CD3FDFF5B /* WebRTC */; };
 		E4ACB5AA2A8B8B1226A465AA /* Signal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B7F89866D15373FD6BB6AB0 /* Signal.swift */; };
 		E654C0D3B21E7A8232A4007A /* Inventory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85ABAB2909D782E53038B0D1 /* Inventory.swift */; };
 		F9A35359534798AB5A8CB84B /* SearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20D8C0CF475FEFED090D67E /* SearchTests.swift */; };
@@ -43,6 +47,7 @@
 
 /* Begin PBXFileReference section */
 		02D864228FB3C1A15DE24DF8 /* CloudScan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudScan.swift; sourceTree = "<group>"; };
+		11C5D547224DD9EDFCA6E004 /* Config.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Config.swift; sourceTree = "<group>"; };
 		11D168A80BB9734EAA859C1E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		175CB19DD11AB7FF8C6FB035 /* Scanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Scanner.swift; sourceTree = "<group>"; };
 		236FA47614EDDAC078A81682 /* LinkPeer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkPeer.swift; sourceTree = "<group>"; };
@@ -60,6 +65,7 @@
 		9F00BDAFC13D8864E005C266 /* LetterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LetterTests.swift; sourceTree = "<group>"; };
 		AB331BC58D14ECBB3902F45B /* Settings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Settings.swift; sourceTree = "<group>"; };
 		B20D8C0CF475FEFED090D67E /* SearchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchTests.swift; sourceTree = "<group>"; };
+		B2933745D9856DF9A29266A3 /* ConfigTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigTests.swift; sourceTree = "<group>"; };
 		BFB91BE4279407E99EED4D81 /* Vocab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Vocab.swift; sourceTree = "<group>"; };
 		C165B4C0C619A7E574203861 /* AfterlistApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AfterlistApp.swift; sourceTree = "<group>"; };
 		C883B05D8DC2C7A5EB12002A /* Letter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Letter.swift; sourceTree = "<group>"; };
@@ -77,7 +83,8 @@
 			files = (
 				5E1E0EEDC2CA0A1D80EC3FA8 /* FirebaseAILogic in Frameworks */,
 				40AF99593A760D5B6D7F5884 /* FirebaseAppCheck in Frameworks */,
-				0704BADFA83B392450ECCFEF /* WebRTC in Frameworks */,
+				0704BADFA83B392450ECCFEF /* FirebaseRemoteConfig in Frameworks */,
+				DD74CD39526EDF59D4C8962C /* WebRTC in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -92,6 +99,7 @@
 				11D168A80BB9734EAA859C1E /* Assets.xcassets */,
 				E6F68EA3A01EBD49FC912451 /* Cloud.swift */,
 				02D864228FB3C1A15DE24DF8 /* CloudScan.swift */,
+				11C5D547224DD9EDFCA6E004 /* Config.swift */,
 				62F7C9590ADA5CE3BEA60AB7 /* ContentView.swift */,
 				68DA6C8D8E4A99A76FD0218C /* Group.swift */,
 				4650FA779B4CEA84A843968D /* Handoff.swift */,
@@ -125,6 +133,7 @@
 		9DC3773050D49F61243CF0CD /* AfterlistTests */ = {
 			isa = PBXGroup;
 			children = (
+				B2933745D9856DF9A29266A3 /* ConfigTests.swift */,
 				9F00BDAFC13D8864E005C266 /* LetterTests.swift */,
 				B20D8C0CF475FEFED090D67E /* SearchTests.swift */,
 			);
@@ -159,6 +168,7 @@
 			packageProductDependencies = (
 				4508A7D585E168376AB1FBB9 /* FirebaseAILogic */,
 				2B90232B09F7D7250531D06D /* FirebaseAppCheck */,
+				DEF4791AD6EA54361C936B0A /* FirebaseRemoteConfig */,
 				6B6348D9BC02A73CD3FDFF5B /* WebRTC */,
 			);
 			productName = Afterlist;
@@ -245,6 +255,7 @@
 				A8DD1C0AB4B4CFF21630319B /* AppModel.swift in Sources */,
 				9F236F61DEA0027CC967B64D /* Cloud.swift in Sources */,
 				993B783FB9287C86A15A6EEF /* CloudScan.swift in Sources */,
+				340359A5ADE901D918631F0A /* Config.swift in Sources */,
 				C6A752DC504DC59D59FE979C /* ContentView.swift in Sources */,
 				A1EC25E8E80EF467119C23B8 /* Group.swift in Sources */,
 				FAE261BEA103E4AA144CCA6F /* Handoff.swift in Sources */,
@@ -269,6 +280,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				42AF07629D7816A2D8EF51AE /* Config.swift in Sources */,
+				8DC5B7DB463D62183791FA61 /* ConfigTests.swift in Sources */,
 				A1A33B8387851A705749D728 /* Group.swift in Sources */,
 				62B5A2182FB5DE9F7E0D3155 /* Inventory.swift in Sources */,
 				4EDD32AB94C5679484BC03EE /* Letter.swift in Sources */,
@@ -565,6 +578,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = A80D939D41041D6D74D53306 /* XCRemoteSwiftPackageReference "WebRTC" */;
 			productName = WebRTC;
+		};
+		DEF4791AD6EA54361C936B0A /* FirebaseRemoteConfig */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 35C1F5B6927BE13B9E361798 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
+			productName = FirebaseRemoteConfig;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

@@ -65,12 +65,13 @@ private struct DeviceScan: ScanRunner {
 /// Printed text on an item (brand, model, a label) turns a lookalike hunt into a text search.
 /// Read with Apple's on-device text recogniser; nothing leaves the iPhone here.
 enum LabelReader {
-    static func read(_ image: UIImage) async -> String {
-        guard let cg = image.cgImage else { return "" }
+    /// nil when the recogniser did not run; otherwise the text, or "" when nothing readable was found.
+    static func read(_ image: UIImage) async -> String? {
+        guard let cg = image.cgImage else { return nil }
         var req = RecognizeTextRequest()
         req.recognitionLevel = .accurate
         req.usesLanguageCorrection = false
-        guard let found = try? await req.perform(on: cg) else { return "" }
+        guard let found = try? await req.perform(on: cg) else { return nil }
         let lines = found.compactMap { $0.topCandidates(1).first }.filter { $0.confidence >= 0.5 }.map(\.string)
         let t = String(lines.joined(separator: " ").prefix(80)).trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"'“”‘’")))
         return t.filter { $0.isLetter || $0.isNumber }.count >= 2 ? t : ""

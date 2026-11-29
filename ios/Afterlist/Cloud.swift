@@ -3,13 +3,41 @@ import UIKit
 import FirebaseCore
 import FirebaseAppCheck
 import FirebaseAILogic
+import FirebaseRemoteConfig
 import FoundationModels
 
 /// The cloud half. An owner-drawn crop of one item, plus its name; and, only on an iPhone with no on-device model and
 /// only for a batch the owner said yes to, the downscaled photo for the scan.
 enum Cloud {
-    static let model = "gemini-3.5-flash-lite"
     nonisolated(unsafe) private(set) static var configured = false
+    /// Live settings: code defaults, then Remote Config once fetched (`loadConfig`).
+    nonisolated(unsafe) private(set) static var config = Config.defaults
+    static var model: String { config.cloudModel }
+
+    /// Reads the control plane down (never up): cloud model, cloud-scan kill switch, thinking on identify, SB 495 numbers.
+    /// Only with a configured project; the defaults keep the app whole if it fails or is offline.
+    @MainActor static func loadConfig() async -> Config {
+        guard configured else { return config }
+        let rc = RemoteConfig.remoteConfig()
+        let settings = RemoteConfigSettings()
+        #if DEBUG
+        settings.minimumFetchInterval = 60
+        #else
+        settings.minimumFetchInterval = 3600
+        #endif
+        rc.configSettings = settings
+        rc.setDefaults(Config.defaults.strings as [String: NSObject])
+        _ = try? await rc.fetchAndActivate()  // offline or not set up: keep what we have
+        config = Config.read({ Config.Key.all.contains($0) ? rc.configValue(forKey: $0).stringValue : nil })
+        return config
+    }
+
+    /// With thinking on, Gemini also returns a short summary of how it searched and compared ("How it matched").
+    private static func identifyModel() -> GenerativeModel {
+        let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
+        let gc = config.identifyThinking ? GenerationConfig(temperature: 0.2, thinkingConfig: ThinkingConfig(includeThoughts: true)) : GenerationConfig(temperature: 0.2)
+        return ai.generativeModel(modelName: model, generationConfig: gc, tools: [.googleSearch(), .urlContext()])
+    }
 
     /// Firebase is configured only when GoogleService-Info.plist is bundled; otherwise the app is on-device only.
     static func configure() {
@@ -33,6 +61,8 @@ enum Cloud {
         var tokens: Int
         /// Shop pages URL context really read, from the first candidate's metadata.
         var read: [String]
+        /// Gemini's own thought summary, when thinking is on. Plain text.
+        var thinking: String? = nil
         /// `generativeModel` only calls the cloud, so every reply here really ran there.
         var source: Source = .inCloud
         /// True when URL context read this candidate's page (host without www, path without trailing slash).
@@ -60,7 +90,8 @@ enum Cloud {
             return Price.Link(title: c.web?.title ?? uri, uri: uri)
         }
         let read = (c0?.urlContextMetadata?.urlMetadata ?? []).compactMap { $0.retrievalStatus == .success ? $0.retrievedURL?.absoluteString : nil }
-        return Identified(candidates: candidates, sources: Array(links.prefix(3)), bytesSent: bytes, tokens: tokens(r), read: read)
+        let thinking = r.thoughtSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Identified(candidates: candidates, sources: Array(links.prefix(3)), bytesSent: bytes, tokens: tokens(r), read: read, thinking: thinking?.isEmpty == false ? thinking : nil)
     }
 
     static func identifyPrompt(kind: String, label: String?, printed: String) -> String {
@@ -77,8 +108,7 @@ enum Cloud {
     /// [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal).
     @MainActor static func identify(crop: UIImage, kind: String, label: String?, printed: String, onSend: @MainActor (Int, Int) -> Void) async throws -> Identified {
         guard configured else { throw CloudError.notConfigured }
-        let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
-        let gm = ai.generativeModel(modelName: model, tools: [.googleSearch(), .urlContext()])
+        let gm = identifyModel()
         let jpeg = crop.jpegData(compressionQuality: 0.85) ?? Data()
         let bytes = jpeg.count + printed.utf8.count
         let r: GenerateContentResponse
@@ -106,8 +136,7 @@ enum Cloud {
     /// the same rule as the cloud scan.
     @MainActor static func searchShops(words: String, onSend: @MainActor (Int, Int) -> Void) async throws -> Identified {
         guard configured else { throw CloudError.notConfigured }
-        let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
-        let gm = ai.generativeModel(modelName: model, tools: [.googleSearch(), .urlContext()])
+        let gm = identifyModel()
         let bytes = words.utf8.count
         let r: GenerateContentResponse
         do { r = try await gm.generateContent(shopPrompt(words)) } catch {
@@ -160,12 +189,13 @@ enum Cloud {
     }
 
     enum CloudError: LocalizedError {
-        case notConfigured, noMatch, empty
+        case notConfigured, noMatch, empty, scanOff
         var errorDescription: String? {
             switch self {
             case .notConfigured: "Cloud is not configured on this build"
             case .noMatch: "No match found"
             case .empty: "Nothing came back"
+            case .scanOff: "Cloud scan is off on this build"
             }
         }
     }
@@ -191,6 +221,7 @@ enum Cloud {
     }
 
     func list(_ image: ScanImage) async throws -> ListPass {
+        guard Cloud.config.cloudScan else { throw Cloud.CloudError.scanOff }
         let schema = Schema.object(properties: ["room": .enumeration(values: Room.allCases.map(\.rawValue)), "kinds": .array(items: .enumeration(values: Kind.allCases.map(\.rawValue)))])  // no maxItems: the cloud calls it "too many states"; twoPass caps at 25
         let text = try await send(schema, Scanner.scanPrompt, image)
         let o = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]

@@ -264,6 +264,7 @@ fun ShopsSheet(vm: AppViewModel, words: String, onClose: () -> Unit) {
             }
             if (status.isNotEmpty()) Text(status, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             result?.let { r ->
+                HowMatched(r)
                 r.candidates.forEach { c ->
                     val nm = c.name.ifBlank { words }
                     Column(Modifier.fillMaxWidth().background(p.soft, RoundedCornerShape(18.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {

@@ -21,11 +21,17 @@ import java.io.File
 /** One cloud call: what went, its bytes, and the tokens the cloud reported for it (0 in older saves). */
 data class Sent(val what: String, val bytes: Int, val tokens: Int = 0)
 
+/** Every model call, by where the SDK says it ran. */
+data class Runs(val onDevice: Int = 0, val inCloud: Int = 0) {
+    val all get() = onDevice + inCloud
+}
+
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     val device = "This phone"
     var photos by mutableStateOf(listOf<Photo>()); private set
     var items by mutableStateOf(listOf<Item>()); private set
     var sent by mutableStateOf(listOf<Sent>()); private set
+    var runs by mutableStateOf(Runs()); private set
     var limit by mutableStateOf(150_000.0)
     var californiaTotalLoss by mutableStateOf(false)
     /** The household and policy the list is for. Kept on this phone only; never exported or sent. */
@@ -42,7 +48,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val consent = CloudConsent()
     /** Photos the consent question is open for; empty when it isn't showing. */
     var askingCloud by mutableStateOf(listOf<String>()); private set
-    val cloudOffer get() = noDeviceModel && Ai.cloudConfigured
+    val cloudOffer get() = noDeviceModel && Ai.cloudConfigured && Ai.config.cloudScan
     /** Photos still waiting that the owner hasn't said yes to; with no model they wait until asked again. */
     fun unasked() = photos.filter { it.status == "waiting" && !consent.has(it.id) }.map { it.id }
     fun hasCloudYes(id: String) = consent.has(id)
@@ -60,7 +66,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         Ai.init(app)
         restore()
+        Ai.onRan = { s -> runs = if (s == Source.ON_DEVICE) runs.copy(onDevice = runs.onDevice + 1) else runs.copy(inCloud = runs.inCloud + 1); save() }
         refreshModel()
+        // Remote Config: settings can change without a release; the defaults hold until (and unless) it arrives.
+        viewModelScope.launch { Ai.loadConfig() }
     }
 
     fun refreshModel() = viewModelScope.launch {
@@ -245,7 +254,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }.also { letter = it.text }
     }
 
-    fun policyResult() = policy(items, limit, californiaTotalLoss)
+    fun policyResult() = policy(items, limit, californiaTotalLoss, NoList(Ai.config.noListShare, Ai.config.noListCap))
 
     fun sharedFile(): File = File(getApplication<Application>().cacheDir, "afterlist-items.json").apply { writeText(Gson().toJson(toShared(items, device))) }
 
@@ -253,13 +262,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun wipe() {
         dir.deleteRecursively(); File(dir, "photos").mkdirs()
-        photos = emptyList(); items = emptyList(); sent = emptyList(); seq = 0; answers = emptyMap(); consent.clear()
+        photos = emptyList(); items = emptyList(); sent = emptyList(); runs = Runs(); seq = 0; answers = emptyMap(); consent.clear()
         household = ""; insurer = ""; policyNumber = ""; letter = ""
     }
 
-    private data class Saved(val seq: Int, val photos: List<Photo>, val items: List<Item>, val sent: List<Sent>, val limit: Double, val ca: Boolean, val answers: Map<String, Boolean>? = null, val household: String? = null, val insurer: String? = null, val policyNumber: String? = null)
+    private data class Saved(val seq: Int, val photos: List<Photo>, val items: List<Item>, val sent: List<Sent>, val limit: Double, val ca: Boolean, val answers: Map<String, Boolean>? = null, val household: String? = null, val insurer: String? = null, val policyNumber: String? = null, val runs: Runs? = null)
     fun save() {
-        val s = Saved(seq, photos.map { if (it.status == "scanning") it.copy(status = "waiting") else it }, items, sent, limit, californiaTotalLoss, answers, household, insurer, policyNumber)
+        val s = Saved(seq, photos.map { if (it.status == "scanning") it.copy(status = "waiting") else it }, items, sent, limit, californiaTotalLoss, answers, household, insurer, policyNumber, runs)
         runCatching { stateFile.writeText(Gson().toJson(s)) }
     }
     private fun restore() {
@@ -271,6 +280,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         fun Item.fixed() = copy(objects = objects ?: emptyList(), unsure = unsure ?: emptyList())
         seq = s.seq; photos = s.photos.map { it.fixed() }; sent = s.sent; limit = s.limit; californiaTotalLoss = s.ca
         answers = s.answers ?: emptyMap()
+        runs = s.runs ?: Runs()
         household = s.household ?: ""; insurer = s.insurer ?: ""; policyNumber = s.policyNumber ?: ""
         remerge(s.items.map { it.fixed() })
     }

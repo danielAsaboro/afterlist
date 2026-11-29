@@ -391,3 +391,6 @@ dialog.sheet { width: min(520px, 94vw); }
 .search-count + .items-meta { margin-top: var(--s3); }
 .letter-text { white-space: pre-wrap; font: inherit; line-height: 1.5; margin: 0; max-height: 50vh; overflow: auto; padding: var(--s3) var(--s4); border-radius: 16px; background: var(--soft); }
 .letter-text:empty { display: none; }
+.how-matched { list-style: none; font-size: 0.85rem; color: var(--ink-2); }
+.how-matched summary { cursor: pointer; font-weight: 700; color: var(--ink); }
+.how-matched p { margin: var(--s2) 0 0; white-space: pre-wrap; }

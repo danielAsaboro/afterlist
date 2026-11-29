@@ -235,6 +235,7 @@ fun PriceDialog(item: Item, vm: AppViewModel, onClose: () -> Unit) {
                     }
                 }
                 result?.let { r ->
+                    HowMatched(r)
                     r.candidates.forEach { c ->
                         Column(Modifier.fillMaxWidth().background(pal.soft, RoundedCornerShape(18.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {

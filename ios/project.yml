@@ -28,6 +28,8 @@ targets:
         product: FirebaseAILogic
       - package: Firebase
         product: FirebaseAppCheck
+      - package: Firebase
+        product: FirebaseRemoteConfig
       - package: WebRTC
     settings:
       base:
@@ -46,7 +48,7 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "6.0"
         CODE_SIGN_STYLE: Automatic
-  # Pure logic only (search, vocab, inventory, grouping, cover letter), compiled straight in: no app host, no Firebase.
+  # Pure logic only (search, vocab, inventory, grouping, cover letter, Remote Config values), compiled straight in: no app host, no Firebase.
   AfterlistTests:
     type: bundle.unit-test
     platform: iOS
@@ -57,6 +59,7 @@ targets:
       - path: Afterlist/Inventory.swift
       - path: Afterlist/Group.swift
       - path: Afterlist/Letter.swift
+      - path: Afterlist/Config.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.afterlist.tests

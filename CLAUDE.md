@@ -12,6 +12,7 @@ Sponsor mechanism (critical path): Firebase AI Logic hybrid inference (Web first
 - Search (Home and All items, typed or spoken with the platform's on-device speech): the household's own list is matched on device with no model (`src/search.ts`, tested in `search.test.ts`; `Search.kt`, `Search.swift`); "Search shops" sends only the owner's words, shown first, through `ONLY_IN_CLOUD` + Google Search + URL context → up to 3 candidates that price a matched item or add a new one.
 - Cover letter for the claim: `PREFER_IN_CLOUD`, streamed; offline the SDK falls back to the device. Only the kept list (rooms, names, counts, prices) is sent, after the owner taps Write letter; name, insurer and policy number replace placeholders on the device (`src/letter.ts`, tested in `letter.test.ts`). Exact counts are stated in the prompt so a small model never adds.
 - Every cloud ledger line carries the reply's `usageMetadata` tokens next to its bytes; candidates whose shop page URL context actually fetched (`urlContextMetadata`) are tagged "Shop page read". All three platforms use limited-use App Check tokens. `countTokens` is not used: it would send the photo before the yes.
+- Remote Config is the control plane, read down only (`src/config.ts`, tested in `config.test.ts`): `cloud_model`, `cloud_scan_enabled` (kill switch for the cloud scan), `identify_thinking` (thought summaries shown as "How it matched" on identify and search shops), `ca_no_list_share` / `ca_no_list_cap` (SB 495). Defaults in code; a failed or missing fetch changes nothing. The Settings ledger counts every model call by `inferenceSource` ("AI runs on this device").
 - Same object across photos (on device, no model call): detector boxes + an embedding per box (MediaPipe EfficientDet-Lite0 + MobileNet-V3 on web and Android, Vision saliency + feature prints on iOS), grouped per room and kind, never two boxes from one photo; close calls become a "Same one?" question.
 - `response.inferenceSource` shown on every result; the ledger counts bytes that left the device.
 In scope (v1): add photos/videos → on-device scan → review/merge → speak or type items → price → claim maths → CSV export; IndexedDB persistence.
@@ -26,6 +27,7 @@ Repo map:
 - `src/inventory.ts`: merge, policy maths, CSV, candidate parsing (pure, unit-tested in `inventory.test.ts`).
 - `src/cloudscan.ts`: the two-pass scan over a runner (device or cloud) and the per-batch cloud consent gate (pure, tested in `cloudscan.test.ts`).
 - `src/vocab.ts`: closed room and item vocabularies, plus everyday words for them (search).
+- `src/config.ts`: Remote Config parameters, defaults and validation (pure, tested in `config.test.ts`).
 - `src/letter.ts`: the cover letter's prompt and the on-device fill of the owner's details (pure, tested in `letter.test.ts`).
 - `src/search.ts`: on-device list search and the words sent to search shops (pure, tested in `search.test.ts`).
 - `src/media.ts`: photos/video frames/crops → small JPEGs in memory.

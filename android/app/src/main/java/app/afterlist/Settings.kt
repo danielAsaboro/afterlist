@@ -51,6 +51,7 @@ fun SettingsScreen(vm: AppViewModel) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 LedgerRow(Ic.Phone, DeviceGreen, "Read on this phone", plural(vm.photos.count { it.status == "done" && it.source != Source.IN_CLOUD }, "photo"))
                 LedgerRow(Ic.Cloud, CloudBlue, "Sent to cloud", bytes(vm.sent.sumOf { it.bytes }))
+                LedgerRow(Ic.Check, DeviceGreen, "AI runs on this device", vm.runs.let { r -> if (r.all == 0) "—" else "${Math.round(100.0 * r.onDevice / r.all)}% · ${r.onDevice} of ${r.all}" })
                 if (vm.sent.isEmpty()) Text("No photo has left this phone", fontSize = 13.sp, color = pal.ink2)
                 vm.sent.forEach { Text("${it.what} · ${bytes(it.bytes)}" + (if (it.tokens > 0) " · ${String.format(Locale.US, "%,d", it.tokens)} tokens" else ""), fontSize = 13.sp, color = pal.ink2) }
             }

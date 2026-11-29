@@ -8,6 +8,7 @@ struct AfterlistApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView().environment(model)
+                .task { await model.loadConfig() }
                 .onChange(of: phase) { _, p in if p == .active { model.refreshModel() } }
         }
     }

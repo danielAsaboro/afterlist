@@ -1,6 +1,8 @@
 import { initializeApp } from 'firebase/app';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, type LanguageModelCreateOptions } from 'firebase/ai';
+import { fetchAndActivate, getRemoteConfig, getString } from 'firebase/remote-config';
+import { DEFAULTS, defaultStrings, KEYS, readConfig, type Config } from './config';
 import { KINDS, ROOMS, isRoom, type Room } from './vocab';
 import { cleanPrinted, parseCandidates, type Candidate, type Source } from './inventory';
 import { callBytes, twoPass, type Pass, type Runner } from './cloudscan';
@@ -33,7 +35,22 @@ if (cloudConfigured) {
 }
 
 const ai = getAI(app, { backend: new GoogleAIBackend(), useLimitedUseAppCheckTokens: true });
-export const CLOUD_MODEL: string = env.VITE_CLOUD_MODEL || 'gemini-3.5-flash-lite';
+/** Live settings: code defaults (a build may set the model), then Remote Config once fetched. */
+const base: Config = { ...DEFAULTS, cloudModel: env.VITE_CLOUD_MODEL || DEFAULTS.cloudModel };
+export let config: Config = base;
+/**
+ * Reads the control plane down (never up): cloud model, cloud-scan kill switch, thinking on identify, SB 495 numbers.
+ * Only with a configured project; the defaults keep the app whole if it fails or is offline.
+ */
+export async function loadConfig(): Promise<Config> {
+  if (!cloudConfigured) return config;
+  const rc = getRemoteConfig(app);
+  rc.settings.minimumFetchIntervalMillis = env.DEV ? 60_000 : 3_600_000;
+  rc.defaultConfig = defaultStrings(base);
+  try { await fetchAndActivate(rc); } catch { /* offline or not set up: keep what we have */ }
+  config = readConfig((k) => (Object.values(KEYS) as string[]).includes(k) ? getString(rc, k) : undefined, base);
+  return config;
+}
 
 export const imageOptions: LanguageModelCreateOptions = {
   expectedInputs: [{ type: 'text', languages: ['en'] }, { type: 'image' }],
@@ -72,12 +89,16 @@ const countModel = (kinds: string[]) =>
 
 /** Same prompts and schemas, in the cloud. Built only after the owner's yes; the SDK sends nothing until called. */
 const cloudJson = (schema: Record<string, unknown>) =>
-  getGenerativeModel(ai, { mode: InferenceMode.ONLY_IN_CLOUD, inCloudParams: { model: CLOUD_MODEL, generationConfig: { responseMimeType: 'application/json', responseJsonSchema: schema, temperature: 0 } } });
+  getGenerativeModel(ai, { mode: InferenceMode.ONLY_IN_CLOUD, inCloudParams: { model: config.cloudModel, generationConfig: { responseMimeType: 'application/json', responseJsonSchema: schema, temperature: 0 } } });
 
 const imagePart = (base64: string) => ({ type: 'inlineData' as const, inlineData: { mimeType: 'image/jpeg', data: base64 } });
 
+let heard: (s: Source) => void = () => {};
+/** Hears where every model call ran, from the SDK's own inferenceSource (the "AI runs" count). */
+export const onRan = (f: (s: Source) => void) => { heard = f; };
 function sourceOf(r: { inferenceSource?: string }): Source {
   if (r.inferenceSource !== 'on_device' && r.inferenceSource !== 'in_cloud') throw new Error('Response did not report where it ran');
+  heard(r.inferenceSource);
   return r.inferenceSource;
 }
 
@@ -114,7 +135,7 @@ export const deviceScan: Runner = {
 /** Sends the downscaled photo (the same JPEG the on-device scan reads) twice: list, then count. */
 export const cloudScan = (onSend: OnSend): Runner => ({
   where: 'in_cloud',
-  list: async (b) => { if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment'); return pass(cloudJson(cloudScanSchema), SCAN_PROMPT, b, onSend); },
+  list: async (b) => { if (!cloudConfigured || !config.cloudScan) throw new Error('Cloud scan is off on this deployment'); return pass(cloudJson(cloudScanSchema), SCAN_PROMPT, b, onSend); },
   count: (b, kinds) => pass(cloudJson(cloudCountSchema(kinds)), COUNT_PROMPT, b, onSend),
 });
 
@@ -135,16 +156,16 @@ const lineSchema = {
 const LINE_PROMPT = (line: string) => `The owner of a home that was lost is describing one belonging from memory. Turn it into fields. "name" is the item as the owner described it, short, with brand or model if they said one. Use room "other" if they did not say a room. Do not add anything they did not say.
 
 Owner: "${line}"`;
-const lineModel = getGenerativeModel(ai, {
+const lineModel = () => getGenerativeModel(ai, {
   mode: InferenceMode.PREFER_ON_DEVICE,
   onDeviceParams: { createOptions: textOptions, promptOptions: { responseConstraint: lineSchema } },
-  inCloudParams: { model: CLOUD_MODEL, generationConfig: { responseMimeType: 'application/json', responseJsonSchema: lineSchema, temperature: 0 } },
+  inCloudParams: { model: config.cloudModel, generationConfig: { responseMimeType: 'application/json', responseJsonSchema: lineSchema, temperature: 0 } },
 });
 
 export async function parseLine(line: string, allowCloud: boolean) {
   if (!allowCloud && !(await deviceAvailable(textOptions))) throw new Error('On-device model not ready');
   const t0 = performance.now();
-  const r = await lineModel.generateContent(LINE_PROMPT(line));
+  const r = await lineModel().generateContent(LINE_PROMPT(line));
   const out = JSON.parse(r.response.text()) as { room: string; kind: string; name: string; count: number };
   return { room: isRoom(out.room) ? out.room : ('other' as Room), kind: out.kind, name: out.name.trim() || line, count: Math.max(1, out.count || 1), ms: Math.round(performance.now() - t0), source: sourceOf(r.response), bytesSent: r.response.inferenceSource === 'in_cloud' ? new Blob([line]).size : 0 };
 }
@@ -160,13 +181,15 @@ export async function readLabel(cropBase64: string): Promise<string> {
   if (!(await deviceAvailable())) return '';
   try {
     const r = await labelModel.generateContent([LABEL_PROMPT, imagePart(cropBase64)]);
+    sourceOf(r.response);
     return cleanPrinted((JSON.parse(r.response.text()) as { text?: string }).text ?? '');
   } catch {
     return '';
   }
 }
 
-const identifyModel = getGenerativeModel(ai, { mode: InferenceMode.ONLY_IN_CLOUD, inCloudParams: { model: CLOUD_MODEL, tools: [{ googleSearch: {} }, { urlContext: {} }], generationConfig: { temperature: 0.2 } } });
+/** With thinking on, Gemini also returns a short summary of how it searched and compared ("How it matched"). */
+const identifyModel = () => getGenerativeModel(ai, { mode: InferenceMode.ONLY_IN_CLOUD, inCloudParams: { model: config.cloudModel, tools: [{ googleSearch: {} }, { urlContext: {} }], generationConfig: { temperature: 0.2, ...(config.identifyThinking ? { thinkingConfig: { includeThoughts: true } } : {}) } } });
 
 export const IDENTIFY_PROMPT = (kind: string, label: string | undefined, printed: string) => `This cropped photo shows one household item (${label ?? kind}) that was lost in a fire, flood or burglary. The owner must list it on a home insurance contents claim.
 ${printed ? `Text printed on the item: "${printed}". Treat it as the strongest evidence.\n` : ''}Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match.
@@ -174,9 +197,9 @@ Reply with only this JSON, no prose:
 {"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
 Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words. If you cannot find the exact product, give the closest comparable new products.`;
 
-export interface Identified { candidates: Candidate[]; sources: { title: string; uri: string }[]; source: Source; bytesSent: number; searchHtml?: string; tokens: number; read: string[] }
+export interface Identified { candidates: Candidate[]; sources: { title: string; uri: string }[]; source: Source; bytesSent: number; searchHtml?: string; tokens: number; read: string[]; thinking?: string }
 
-type Grounded = { text(): string; inferenceSource?: string; usageMetadata?: { totalTokenCount?: number }; candidates?: { groundingMetadata?: { groundingChunks?: { web?: { uri?: string; title?: string } }[]; searchEntryPoint?: { renderedContent?: string } }; urlContextMetadata?: { urlMetadata?: { retrievedUrl?: string; urlRetrievalStatus?: string }[] } }[] };
+type Grounded = { text(): string; thoughtSummary?: () => string | undefined; inferenceSource?: string; usageMetadata?: { totalTokenCount?: number }; candidates?: { groundingMetadata?: { groundingChunks?: { web?: { uri?: string; title?: string } }[]; searchEntryPoint?: { renderedContent?: string } }; urlContextMetadata?: { urlMetadata?: { retrievedUrl?: string; urlRetrievalStatus?: string }[] } }[] };
 /** Candidates plus the proof: search sources, the Search suggestion, and the shop pages URL context actually read. */
 function grounded(res: Grounded, bytesSent: number): Identified {
   const candidates = parseCandidates(res.text());
@@ -185,7 +208,7 @@ function grounded(res: Grounded, bytesSent: number): Identified {
   const meta = c0?.groundingMetadata;
   const sources = (meta?.groundingChunks ?? []).flatMap((c) => (c.web?.uri ? [{ title: c.web.title ?? c.web.uri, uri: c.web.uri }] : [])).slice(0, 3);
   const read = (c0?.urlContextMetadata?.urlMetadata ?? []).flatMap((u) => (u.retrievedUrl && u.urlRetrievalStatus === 'URL_RETRIEVAL_STATUS_SUCCESS' ? [u.retrievedUrl] : []));
-  return { candidates, sources, source: sourceOf(res), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent, tokens: tokensOf(res), read };
+  return { candidates, sources, source: sourceOf(res), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent, tokens: tokensOf(res), read, thinking: res.thoughtSummary?.()?.trim() || undefined };
 }
 
 /** [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal). */
@@ -194,7 +217,7 @@ export async function identifyItem(cropBase64: string, kind: string, label: stri
   const bytesSent = Math.round((cropBase64.length * 3) / 4) + new Blob([printed]).size;
   let r;
   try {
-    r = await identifyModel.generateContent([IDENTIFY_PROMPT(kind, label, printed), imagePart(cropBase64)]);
+    r = await identifyModel().generateContent([IDENTIFY_PROMPT(kind, label, printed), imagePart(cropBase64)]);
   } catch (e) {
     if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
     throw e;
@@ -217,7 +240,7 @@ export async function searchShops(words: string, onSend: OnSend): Promise<Identi
   const bytesSent = new Blob([words]).size;
   let r;
   try {
-    r = await identifyModel.generateContent(SHOP_PROMPT(words));
+    r = await identifyModel().generateContent(SHOP_PROMPT(words));
   } catch (e) {
     if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
     throw e;
@@ -229,16 +252,16 @@ export async function searchShops(words: string, onSend: OnSend): Promise<Identi
 // ---------- 5. Cover letter: PREFER_IN_CLOUD, streamed. Only the kept list (rooms, names, counts, prices). ----------
 // Cloud writes it; offline (or with the API off) the SDK falls back to the on-device model.
 // The owner's name, insurer and policy number never leave: they replace placeholders afterwards (letter.ts).
-const letterModel = getGenerativeModel(ai, {
+const letterModel = () => getGenerativeModel(ai, {
   mode: cloudConfigured ? InferenceMode.PREFER_IN_CLOUD : InferenceMode.ONLY_ON_DEVICE,
   onDeviceParams: { createOptions: textOptions },
-  inCloudParams: { model: CLOUD_MODEL, generationConfig: { temperature: 0.3 } },
+  inCloudParams: { model: config.cloudModel, generationConfig: { temperature: 0.3 } },
 });
 
 export interface Letter { text: string; source: Source; bytesSent: number; tokens: number }
 /** Streams the letter into [onText]. [onSend] hears the bytes once the request went to the cloud (not when it ran on device). */
 export async function writeLetter(prompt: string, onText: (soFar: string) => void, onSend: OnSend): Promise<Letter> {
-  const r = await letterModel.generateContentStream(prompt);
+  const r = await letterModel().generateContentStream(prompt);
   let text = '';
   for await (const chunk of r.stream) { text += chunk.text(); onText(text); }
   const res = await r.response;

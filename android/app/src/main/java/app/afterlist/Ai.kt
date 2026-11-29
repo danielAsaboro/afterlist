@@ -18,6 +18,14 @@ import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.UrlRetrievalStatus
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.remoteconfig.remoteConfig
+import com.google.firebase.remoteconfig.remoteConfigSettings
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import java.util.concurrent.ConcurrentHashMap
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
@@ -34,6 +42,7 @@ import java.io.ByteArrayOutputStream
  *   on an owner-drawn crop. The cloud returns up to three products; the owner says which one it is.
  * - Cover letter: PREFER_IN_CLOUD, streamed, on the kept list only (see Letter.kt).
  * Every cloud call reports its bytes and the tokens the cloud billed through `onSend(bytes, tokens)`.
+ * Cloud models are built from [config] at call time, so a Remote Config change applies to the next call.
  */
 @OptIn(PublicPreviewAPI::class)
 object Ai {
@@ -60,6 +69,40 @@ object Ai {
 
     private val ai get() = Firebase.ai(backend = GenerativeBackend.googleAI(), useLimitedUseAppCheckTokens = true)
 
+    /** Code defaults (the build may set the model), then Remote Config once fetched. */
+    private val base = Config.DEFAULTS.copy(cloudModel = BuildConfig.CLOUD_MODEL.ifBlank { Config.DEFAULTS.cloudModel })
+    /** Live settings, read by the UI too; changes only when Remote Config delivers valid values. */
+    var config by mutableStateOf(base)
+        private set
+
+    /**
+     * Reads the control plane down (never up): cloud model, cloud-scan kill switch, thinking on identify, SB 495 numbers.
+     * Only with a configured project; the defaults keep the app whole if it fails or is offline. No App Check needed.
+     */
+    suspend fun loadConfig(): Config {
+        if (!cloudConfigured) return config
+        val rc = Firebase.remoteConfig
+        runCatching {
+            rc.setConfigSettingsAsync(remoteConfigSettings { minimumFetchIntervalInSeconds = if (BuildConfig.DEBUG) 60 else 3600 }).done()
+            rc.setDefaultsAsync(defaultStrings(base)).done()
+            rc.fetchAndActivate().done()
+        } // offline or not set up: keep what we have
+        config = readConfig({ k -> if (k in Config.KEYS) rc.getString(k) else null }, base)
+        return config
+    }
+
+    /** Waits for a Play services task; its failure is thrown here. */
+    private suspend fun <T> com.google.android.gms.tasks.Task<T>.done(): T = kotlinx.coroutines.suspendCancellableCoroutine { k ->
+        addOnCompleteListener { t -> k.resumeWith(if (t.isSuccessful) Result.success(t.result) else Result.failure(t.exception ?: IllegalStateException("Task failed"))) }
+    }
+
+    /** One model per settings it was built with; rebuilt only when Remote Config changes the model or thinking. */
+    private val models = ConcurrentHashMap<String, GenerativeModel>()
+    private fun model(key: String, build: () -> GenerativeModel) = models.getOrPut("$key|${config.cloudModel}|${config.identifyThinking}", build)
+
+    /** Hears where every model call ran, from the SDK's own inferenceSource (the "AI runs" count). */
+    var onRan: (Source) -> Unit = {}
+
     private val scanSchema = Schema.obj(
         mapOf(
             "room" to Schema.enumeration(ROOMS),
@@ -69,7 +112,7 @@ object Ai {
 
     private val scanModel by lazy {
         ai.generativeModel(
-            modelName = BuildConfig.CLOUD_MODEL,
+            modelName = base.cloudModel,
             generationConfig = generationConfig { responseMimeType = "application/json"; responseSchema = scanSchema },
             onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_ON_DEVICE),
         )
@@ -78,7 +121,7 @@ object Ai {
     private fun countSchema(kinds: List<String>) = Schema.obj(kinds.associateWith { Schema.integer() })
 
     private fun checklistModel(kinds: List<String>) = ai.generativeModel(
-        modelName = BuildConfig.CLOUD_MODEL,
+        modelName = base.cloudModel,
         generationConfig = generationConfig { responseMimeType = "application/json"; responseSchema = countSchema(kinds) },
         onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_ON_DEVICE),
     )
@@ -107,7 +150,9 @@ object Ai {
         val o = JSONObject(text ?: "{}")
         return CountPass(kinds.associateWith { o.optInt(it, 0) }, source, bytes)
     }
-    private fun sourceOf(s: InferenceSource?) = when (s) { InferenceSource.ON_DEVICE -> Source.ON_DEVICE; InferenceSource.IN_CLOUD -> Source.IN_CLOUD; else -> error("Response did not report where it ran") }
+    /** Where a call ran, as the SDK reported it (never assumed); every report is counted through [onRan]. */
+    private fun reported(s: InferenceSource?) = when (s) { InferenceSource.ON_DEVICE -> Source.ON_DEVICE; InferenceSource.IN_CLOUD -> Source.IN_CLOUD; else -> null }?.also { onRan(it) }
+    private fun sourceOf(s: InferenceSource?) = reported(s) ?: error("Response did not report where it ran")
 
     /** Every call is on-device; an on-device failure is reported, never retried in the cloud. */
     val deviceScan = object : ScanRunner<ScanImage> {
@@ -121,7 +166,7 @@ object Ai {
 
     /** Same prompts and schemas, ONLY_IN_CLOUD. Used only for photos the owner said yes to, on a phone with no on-device model. */
     private fun cloudJson(schema: Schema) = ai.generativeModel(
-        modelName = BuildConfig.CLOUD_MODEL,
+        modelName = config.cloudModel,
         generationConfig = generationConfig { responseMimeType = "application/json"; responseSchema = schema; temperature = 0f },
         onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_IN_CLOUD),
     )
@@ -133,7 +178,7 @@ object Ai {
     fun cloudScan(onSend: (Int, Int) -> Unit) = object : ScanRunner<ScanImage> {
         override val where = Source.IN_CLOUD
         private suspend fun send(schema: Schema, prompt: String, image: ScanImage): Pair<GenerateContentResponse, Int> {
-            check(cloudConfigured) { "Cloud is not configured on this build" }
+            check(cloudConfigured && config.cloudScan) { "Cloud scan is off on this build" }
             val bytes = image.jpeg.size + prompt.toByteArray().size
             val r = try {
                 cloudJson(schema).generateContent(content { inlineData(image.jpeg, "image/jpeg"); text(prompt) })
@@ -148,9 +193,9 @@ object Ai {
         override suspend fun count(image: ScanImage, kinds: List<String>) = send(countSchema(kinds), COUNT_PROMPT, image).let { (r, n) -> countsOf(r.text, kinds, sourceOf(r.inferenceSource), n) }
     }
 
-    private val lineModel by lazy {
+    private fun lineModel() = model("line") {
         ai.generativeModel(
-            modelName = BuildConfig.CLOUD_MODEL,
+            modelName = config.cloudModel,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = Schema.obj(mapOf("room" to Schema.enumeration(ROOMS), "kind" to Schema.enumeration(KINDS + "other"), "name" to Schema.string(), "count" to Schema.integer()))
@@ -162,21 +207,23 @@ object Ai {
     data class Line(val room: String, val kind: String, val name: String, val count: Int, val source: Source, val tokens: Int)
 
     suspend fun parseLine(line: String): Line {
-        val r = lineModel.generateContent("The owner of a home that was lost is describing one belonging from memory. Turn it into fields. \"name\" is the item as the owner described it, short, with brand or model if they said one. Use room \"other\" if they did not say a room. Do not add anything they did not say.\n\nOwner: \"$line\"")
+        val r = lineModel().generateContent("The owner of a home that was lost is describing one belonging from memory. Turn it into fields. \"name\" is the item as the owner described it, short, with brand or model if they said one. Use room \"other\" if they did not say a room. Do not add anything they did not say.\n\nOwner: \"$line\"")
         val o = JSONObject(r.text ?: "{}")
         return Line(
             room = o.optString("room").takeIf { it in ROOMS } ?: "other",
             kind = o.optString("kind", "other"),
             name = o.optString("name").ifBlank { line },
             count = o.optInt("count", 1).coerceAtLeast(1),
-            source = if (r.inferenceSource == InferenceSource.ON_DEVICE) Source.ON_DEVICE else Source.IN_CLOUD,
+            source = sourceOf(r.inferenceSource),
             tokens = if (r.inferenceSource == InferenceSource.IN_CLOUD) tokensOf(r) else 0,
         )
     }
 
-    private val identifyModel by lazy {
+    /** With thinking on, Gemini also returns a short summary of how it searched and compared ("How it matched"). */
+    private fun identifyModel() = model("identify") {
         ai.generativeModel(
-            modelName = BuildConfig.CLOUD_MODEL,
+            modelName = config.cloudModel,
+            generationConfig = generationConfig { if (config.identifyThinking) thinkingConfig = thinkingConfig { includeThoughts = true } },
             tools = listOf(Tool.googleSearch(), Tool.urlContext()),
             onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_IN_CLOUD),
         )
@@ -184,9 +231,9 @@ object Ai {
 
     /**
      * [source] is where the call really ran, from the response's inferenceSource (null when the response didn't say).
-     * [read] holds the shop pages URL context actually retrieved.
+     * [read] holds the shop pages URL context actually retrieved. [thinking] is the model's own thought summary, plain text.
      */
-    class Identified(val candidates: List<Candidate>, val sources: List<Link>, val bytesSent: Int, val source: Source?, val read: List<String>)
+    class Identified(val candidates: List<Candidate>, val sources: List<Link>, val bytesSent: Int, val source: Source?, val read: List<String>, val thinking: String? = null)
 
     /** Candidates plus the proof: search sources and the shop pages URL context read. */
     private fun grounded(r: GenerateContentResponse, bytes: Int): Identified {
@@ -195,8 +242,7 @@ object Ai {
         val c0 = r.candidates.firstOrNull()
         val links = c0?.groundingMetadata?.groundingChunks.orEmpty().mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
         val read = c0?.urlContextMetadata?.urlMetadata.orEmpty().mapNotNull { u -> u.retrievedUrl?.takeIf { u.urlRetrievalStatus == UrlRetrievalStatus.SUCCESS } }
-        val source = when (r.inferenceSource) { InferenceSource.ON_DEVICE -> Source.ON_DEVICE; InferenceSource.IN_CLOUD -> Source.IN_CLOUD; else -> null }
-        return Identified(candidates, links, bytes, source, read)
+        return Identified(candidates, links, bytes, reported(r.inferenceSource), read, r.thoughtSummary?.trim()?.ifEmpty { null })
     }
 
     fun identifyPrompt(kind: String, label: String?, printed: String) = """This cropped photo shows one household item (${label ?: kind}) that was lost in a fire, flood or burglary. The owner must list it on a home insurance contents claim.
@@ -211,7 +257,7 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
         check(cloudConfigured) { "Cloud is not configured on this build" }
         val bytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 85, it) }.size() + printed.toByteArray().size
         val r = try {
-            identifyModel.generateContent(content {
+            identifyModel().generateContent(content {
                 image(crop)
                 text(identifyPrompt(kind, label, printed))
             })
@@ -235,7 +281,7 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
         check(cloudConfigured) { "Cloud is not configured on this build" }
         val bytes = words.toByteArray(Charsets.UTF_8).size
         val r = try {
-            identifyModel.generateContent(shopPrompt(words))
+            identifyModel().generateContent(shopPrompt(words))
         } catch (e: Exception) {
             if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, 0)
             throw e
@@ -245,9 +291,9 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
     }
 
     /** Cloud writes it; offline (or with the API off) the SDK falls back to the on-device model. No response schema. */
-    private val letterModel by lazy {
+    private fun letterModel() = model("letter") {
         ai.generativeModel(
-            modelName = BuildConfig.CLOUD_MODEL,
+            modelName = config.cloudModel,
             generationConfig = generationConfig { temperature = 0.3f },
             onDeviceConfig = OnDeviceConfig(mode = if (cloudConfigured) InferenceMode.PREFER_IN_CLOUD else InferenceMode.ONLY_ON_DEVICE),
         )
@@ -265,7 +311,7 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
         var where: InferenceSource? = null
         var tokens = 0
         try {
-            letterModel.generateContentStream(prompt).collect { c ->
+            letterModel().generateContentStream(prompt).collect { c ->
                 c.inferenceSource?.let { where = it }
                 c.usageMetadata?.let { tokens = it.totalTokenCount }
                 c.text?.let { text.append(it); onText(text.toString()) }

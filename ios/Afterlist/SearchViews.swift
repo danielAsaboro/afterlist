@@ -180,6 +180,7 @@ struct ShopSheet: View {
                     }
                     if !status.isEmpty { Text(status).font(.subheadline.bold()).foregroundStyle(Pal.ink) }
                     if let r = result {
+                        HowMatched(thinking: r.thinking)
                         ForEach(r.candidates) { c in candidate(c, r) }
                         HStack { Spacer(); Button("None of these") { dismiss() }.foregroundStyle(Pal.ink2) }
                     }

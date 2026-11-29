@@ -1,7 +1,7 @@
 import '@fontsource/atkinson-hyperlegible-next/400.css';
 import '@fontsource/atkinson-hyperlegible-next/700.css';
 import './style.css';
-import { availability, cloudConfigured, cloudScan, deviceScan, identifyItem, initializeDeviceModel, parseLine, readLabel, searchShops, writeLetter, cloudError, type Availability, type Candidate, type Identified } from './firebase';
+import { availability, cloudConfigured, cloudScan, deviceScan, identifyItem, initializeDeviceModel, parseLine, readLabel, searchShops, writeLetter, cloudError, config, loadConfig, onRan, type Availability, type Candidate, type Identified } from './firebase';
 import { CloudConsent, scanGated } from './cloudscan';
 import { combine, itemKey, lineTotal, mergeItems, parseShared, policy, toCsv, toShared, unitPrice, type Item, type Photo, type Seen } from './inventory';
 import { pairKey } from './group';
@@ -45,6 +45,9 @@ const remerge = () => { items = mergeItems(photos, items, answers); };
 const sent: { what: string; bytes: number; tokens?: number }[] = [];
 /** Bytes handed to the household's own devices over the same Wi-Fi link: never through a server. */
 const handed: { to: string; bytes: number }[] = [];
+/** Every model call, by where the SDK says it ran. */
+const calls = { on_device: 0, in_cloud: 0 };
+onRan((s) => { calls[s]++; persist(); });
 /** What other devices call this one; the owner can change it when connecting. */
 let myName = DEVICE === 'This phone' ? 'Phone' : 'Laptop';
 let seq = 0;
@@ -54,7 +57,7 @@ let ca = false;
 let household = '';
 let insurer = '';
 let policyNumber = '';
-const policyNow = () => policy(view(), Number(limit.replace(/[^0-9.]/g, '')) || 0, ca);
+const policyNow = () => policy(view(), Number(limit.replace(/[^0-9.]/g, '')) || 0, ca, { share: config.noListShare, cap: config.noListCap });
 
 // ---------- on-device model ----------
 let deviceReady = false;
@@ -100,7 +103,7 @@ async function downloadModel() {
 /** The owner's yes, per batch. In memory only: never saved, never assumed for the next batch. */
 const consent = new CloudConsent();
 const noDeviceModel = () => model === 'unavailable';
-const cloudOffer = () => noDeviceModel() && cloudConfigured;
+const cloudOffer = () => noDeviceModel() && cloudConfigured && config.cloudScan;
 /** Photos still waiting that the owner hasn't said yes to; with no model they wait until asked again. */
 const unasked = () => photos.filter((p) => p.status === 'waiting' && !consent.has(p.id));
 const cloudDlg = $<HTMLDialogElement>('cloud-dlg');
@@ -390,7 +393,7 @@ function showShopCandidates(f: { words: string; targets: Item[] }, r: Identified
       c.why ? el('p', { className: 'candidate-why' }, c.why) : null,
       el('div', { className: 'candidate-actions' }, exact, close));
   });
-  $('find-candidates').replaceChildren(...list, el('li', { className: 'candidate-none' }, button('None of these', () => findDlg.close(), 'quiet')));
+  $('find-candidates').replaceChildren(...howMatched(r), ...list, el('li', { className: 'candidate-none' }, button('None of these', () => findDlg.close(), 'quiet')));
   if (r.searchHtml) {
     // Google Search suggestions must be shown with grounded results; isolate their markup.
     const host = el('div');
@@ -499,7 +502,7 @@ function showCandidates(it: Item, r: Identified) {
   });
   const none = el('button', { type: 'button', className: 'quiet' }, 'None of these');
   none.addEventListener('click', () => dlg.close());
-  $('candidates').replaceChildren(...list, el('li', { className: 'candidate-none' }, none));
+  $('candidates').replaceChildren(...howMatched(r), ...list, el('li', { className: 'candidate-none' }, none));
   $('candidates').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
   if (r.searchHtml) {
     // Google Search suggestions must be shown with grounded results; isolate their markup.
@@ -634,6 +637,8 @@ function tag(source?: string, ms?: number) {
 const urlKey = (u: string) => { try { const x = new URL(u); return `${x.host.replace(/^www\./, '')}${x.pathname.replace(/\/$/, '')}`; } catch { return u; } };
 /** The shop page behind a candidate was really fetched by URL context, not only named by the model. */
 const pageTag = (r: Identified, c: Candidate) => (c.url && r.read.some((u) => urlKey(u) === urlKey(c.url)) ? el('span', { className: 'tag' }, 'Shop page read') : null);
+/** Gemini's own thought summary: how it searched and compared. Plain text, never markup. */
+const howMatched = (r: Identified) => (r.thinking ? [el('li', { className: 'how-matched' }, el('details', {}, el('summary', {}, 'How it matched'), el('p', {}, r.thinking)))] : []);
 const roomTag = (room: string) => el('span', { className: 'tag room' }, cap(room));
 function photoStatus(p: Photo) {
   if (p.status === 'done') return tag(p.source, p.ms);
@@ -946,6 +951,7 @@ function settingsView(): View {
   const ledgerDevice = el('strong', {});
   const ledgerCloud = el('strong', {});
   const ledgerLocal = el('strong', {});
+  const ledgerRuns = el('strong', {});
   const localRow = el('div', { className: 'kv' }, el('span', { className: 'badge-icon' }, icon('wifi')), el('span', {}, 'Sent to your devices on this Wi-Fi'), ledgerLocal);
   const lines = el('ul', { className: 'ledger-lines' });
   const notice = el('p', { className: 'notice' }, 'Cloud not configured: pricing is off, everything else runs on this device.');
@@ -962,6 +968,8 @@ function settingsView(): View {
     ledgerCloud.textContent = bytes(sent.reduce((s, x) => s + x.bytes, 0));
     localRow.hidden = !handed.length;
     ledgerLocal.textContent = bytes(handed.reduce((s, x) => s + x.bytes, 0));
+    const all = calls.on_device + calls.in_cloud;
+    ledgerRuns.textContent = all ? `${Math.round((100 * calls.on_device) / all)}% · ${calls.on_device} of ${all}` : '—';
     const ls = [...sent.map((s) => `${s.what} · ${bytes(s.bytes)}${s.tokens ? ` · ${s.tokens.toLocaleString('en-US')} tokens` : ''}`), ...handed.map((h) => `Photos and list to ${h.to}, on this Wi-Fi · ${bytes(h.bytes)}`)];
     lines.replaceChildren(...(ls.length ? ls.map((l) => el('li', {}, l)) : [el('li', {}, 'No photo has left this device')]));
   };
@@ -975,6 +983,7 @@ function settingsView(): View {
       el('div', { className: 'card pad stack' },
         el('div', { className: 'kv' }, el('span', { className: 'badge-icon device' }, icon('phone')), el('span', {}, 'Read on this device'), ledgerDevice),
         el('div', { className: 'kv' }, el('span', { className: 'badge-icon cloud' }, icon('cloud')), el('span', {}, 'Sent to cloud'), ledgerCloud),
+        el('div', { className: 'kv' }, el('span', { className: 'badge-icon device' }, icon('check')), el('span', {}, 'AI runs on this device'), ledgerRuns),
         localRow, lines),
       el('h2', { className: 'block-title' }, 'Your list'),
       el('div', { className: 'card list-card' },
@@ -1055,6 +1064,7 @@ function persist() {
       items,
       shared,
       sent,
+      calls,
       handed,
       name: myName,
       roomSetByUser: [...roomSetByUser],
@@ -1068,7 +1078,7 @@ function persist() {
   }, 400);
 }
 
-interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; shared?: Item[]; sent: typeof sent; handed?: typeof handed; name?: string; roomSetByUser: string[]; answers?: Record<string, boolean>; limit: string; ca: boolean; household?: string; insurer?: string; policyNumber?: string }
+interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; shared?: Item[]; sent: typeof sent; calls?: typeof calls; handed?: typeof handed; name?: string; roomSetByUser: string[]; answers?: Record<string, boolean>; limit: string; ca: boolean; household?: string; insurer?: string; policyNumber?: string }
 async function restore() {
   const st = await load<Saved>('v1');
   if (st) {
@@ -1079,6 +1089,7 @@ async function restore() {
     shared = st.shared ?? [];
     sent.push(...(st.sent ?? []));
     handed.push(...(st.handed ?? []));
+    Object.assign(calls, st.calls ?? {});
     if (st.name) myName = st.name;
     (st.roomSetByUser ?? []).forEach((id) => roomSetByUser.add(id));
     answers = st.answers ?? {};
@@ -1095,3 +1106,5 @@ async function restore() {
 render();
 // Rebuild once the saved state is in, so form views show it.
 void Promise.all([restore(), checkModel()]).then(() => { mounted = ''; render(); pump(); });
+// Remote Config: settings can change without a release; the defaults hold until (and unless) it arrives.
+void loadConfig().then(() => { mounted = ''; render(); });

@@ -23,6 +23,7 @@ struct SettingsView: View {
                     // Green and blue here mean only where something ran: on this iPhone, or in the cloud.
                     Ledger(icon: "iphone", tint: Pal.device, bg: Pal.deviceBg, label: "Read on this iPhone", value: plural(done, "photo"))
                     Ledger(icon: "cloud", tint: Pal.cloud, bg: Pal.cloudBg, label: "Sent to cloud", value: bytes(model.sent.reduce(0) { $0 + $1.bytes }))
+                    Ledger(icon: "checkmark", tint: Pal.device, bg: Pal.deviceBg, label: "AI runs on this iPhone", value: model.runs.summary)
                     if !model.handed.isEmpty {
                         Ledger(icon: "wifi", tint: Pal.ink2, bg: Pal.soft, label: "Sent to your devices on this Wi-Fi", value: bytes(model.handed.reduce(0) { $0 + $1.bytes }))
                     }
