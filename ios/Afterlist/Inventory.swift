@@ -61,7 +61,7 @@ func parseCandidates(_ text: String) -> [Candidate] {
 
 struct Item: Codable, Identifiable, Sendable {
     enum Decision: String, Codable, Sendable { case pending, keep, reject }
-    enum Origin: String, Codable, Sendable { case photo, spoken }
+    enum Origin: String, Codable, Sendable { case photo, spoken, shared }
     var id: String { key }
     var key: String
     var room: Room
@@ -128,6 +128,23 @@ func mergeItems(_ photos: [Photo], _ previous: [Item], answers: [String: Bool] =
         }
     }
     return order.compactMap { byKey[$0] }.sorted { ($0.room.rawValue, $0.kind) < ($1.room.rawValue, $1.kind) }
+}
+
+/// Lists from other devices folded into this one, as the web app's combine(): the same item (by key) is one row,
+/// with the larger count, every device and photo, and the first decision and price that were made.
+func combine(_ local: [Item], _ shared: [Item]) -> [Item] {
+    var out = Dictionary(local.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+    for s in shared {
+        guard var it = out[s.key] else { var n = s; n.origin = s.origin == .spoken ? .spoken : .shared; out[s.key] = n; continue }
+        it.count = max(it.count, s.count)
+        for d in s.devices where !it.devices.contains(d) { it.devices.append(d) }
+        for id in s.photoIds where !it.photoIds.contains(id) { it.photoIds.append(id) }
+        if it.decision == .pending { it.decision = s.decision }
+        if it.price == nil { it.price = s.price }
+        if it.manualUsd == nil { it.manualUsd = s.manualUsd }
+        out[s.key] = it
+    }
+    return out.values.sorted { ($0.room.rawValue, $0.kind) < ($1.room.rawValue, $1.kind) }
 }
 
 struct Policy { var listed: Double; var unpriced: Int; var advance: Double; var unlocks: Double }

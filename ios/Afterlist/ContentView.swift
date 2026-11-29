@@ -1,380 +1,406 @@
 import SwiftUI
 import PhotosUI
 
-let deviceGreen = Color(red: 0.08, green: 0.42, blue: 0.26)
-let cloudBlue = Color(red: 0.04, green: 0.34, blue: 0.82)
+enum TabID: Hashable { case home, photos, profile, settings }
+/// Pages pushed over a tab: a room's items (or all items when nil), one photo.
+enum Route: Hashable { case items(Room?), photo(String) }
 
-struct SourceTag: View {
-    let source: Source
-    var ms: Int? = nil
+@MainActor @Observable
+final class Nav {
+    var tab: TabID = .home
+    var adding = false
+    var linking = false
+    /// The words a shop search sheet is open for.
+    var shopping: ShopWords?
+}
+
+/// Four tabs (Home, Photos, Profile, Settings); room items and single photos push over them. Same structure as web and Android.
+struct ContentView: View {
+    @State private var nav = Nav()
+    @State private var listener = Listener()
     var body: some View {
-        Text(source == .onDevice ? "On this device\(ms.map { String(format: " · %.1f s", Double($0) / 1000) } ?? "")" : "Cloud")
-            .font(.caption.bold())
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .foregroundStyle(source == .onDevice ? deviceGreen : cloudBlue)
-            .background((source == .onDevice ? deviceGreen : cloudBlue).opacity(0.12), in: .rect(cornerRadius: 6))
+        @Bindable var nav = nav
+        TabView(selection: $nav.tab) {
+            Tab("Home", systemImage: "house", value: TabID.home) { NavigationStack { HomeView().routes() } }
+            Tab("Photos", systemImage: "photo.on.rectangle", value: TabID.photos) { NavigationStack { PhotosView().routes() } }
+            Tab("Profile", systemImage: "person", value: TabID.profile) { NavigationStack { ProfileView() } }
+            Tab("Settings", systemImage: "slider.horizontal.3", value: TabID.settings) { NavigationStack { SettingsView() } }
+        }
+        .tint(Pal.ink)
+        .environment(nav)
+        .environment(listener)
+        .sheet(isPresented: $nav.adding) { AddLineSheet() }
+        .sheet(item: $nav.shopping) { ShopSheet(words: $0.words) }
+        .sheet(isPresented: $nav.linking) { LinkView() }
+        .cloudScanAlert()
     }
 }
 
-struct ContentView: View {
+/// Asked per batch, only on an iPhone with no on-device model. Nothing is sent unless the owner taps Scan.
+private struct CloudScanAlert: ViewModifier {
+    @Environment(AppModel.self) private var model
+    func body(content: Content) -> some View {
+        let n = model.askingCloud.count
+        content.alert(n == 1 ? "Scan this photo in the cloud?" : "Scan these photos in the cloud?",
+                      isPresented: Binding(get: { !model.askingCloud.isEmpty }, set: { if !$0 && !model.askingCloud.isEmpty { model.answerCloud(false) } })) {
+            Button("Scan \(plural(n, "photo")) in the cloud") { model.answerCloud(true) }
+            Button("Not now", role: .cancel) { model.answerCloud(false) }
+        } message: {
+            Text("This device can’t read photos by itself. If you continue, a smaller copy of \(n == 1 ? "this photo" : "each of these \(n) photos") is sent to Google (Firebase AI Logic, Gemini) to list the items, then the copies are discarded by the app. It’s optional: you can skip this and type or speak items instead.")
+        }
+    }
+}
+extension View { func cloudScanAlert() -> some View { modifier(CloudScanAlert()) } }
+
+extension View {
+    func routes() -> some View {
+        navigationDestination(for: Route.self) { r in
+            switch r {
+            case .items(let room): ItemsView(room: room)
+            case .photo(let id): PhotoDetail(id: id)
+            }
+        }
+    }
+    /// Pages pushed over a tab hide the tab bar, as on web and Android.
+    func pushed(_ title: String) -> some View {
+        background(Pal.page).navigationTitle(title).navigationBarTitleDisplayMode(.inline).toolbar(.hidden, for: .tabBar)
+    }
+}
+
+/// Opens the photo picker; whatever is picked is read on this iPhone.
+struct AddPhotos<L: View>: View {
     @Environment(AppModel.self) private var model
     @State private var picks: [PhotosPickerItem] = []
-    @State private var line = ""
-    @State private var lineError: String?
-    @State private var pricing: Item?
-    @State private var confirmWipe = false
+    @ViewBuilder let label: () -> L
+    var body: some View {
+        PhotosPicker(selection: $picks, matching: .any(of: [.images, .videos]), photoLibrary: .shared()) { label() }
+            .onChange(of: picks) { _, new in
+                guard !new.isEmpty else { return }
+                Task { await model.add(new); picks = [] }
+            }
+    }
+}
+
+// MARK: - Home
+
+struct HomeView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Nav.self) private var nav
 
     var body: some View {
-        @Bindable var model = model
-        NavigationStack {
-            List {
-                Section {
-                    HStack(spacing: 8) {
-                        Circle().fill(model.deviceReady ? deviceGreen : .orange).frame(width: 8, height: 8)
-                        Text(model.modelState).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    let addTitle = model.photos.isEmpty ? "Add photos and videos of your home" : "Add more"
-                    PhotosPicker(selection: $picks, matching: .any(of: [.images, .videos]), photoLibrary: .shared()) {
-                        Label(addTitle, systemImage: "photo.on.rectangle.angled")
-                            .font(.headline)
-                    }
-                    .onChange(of: picks) { _, new in
-                        guard !new.isEmpty else { return }
-                        Task { await model.add(new); picks = [] }
-                    }
-                    if model.busy { ProgressView() }
+        let v = model.view
+        let rooms = Room.allCases.filter { r in v.contains { $0.room == r } || model.photos.contains { $0.room == r } }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                hero(v)
+                HomeSearch().padding(.horizontal, 20).padding(.top, 20)
+                SectionLabel(text: "Add to your list").padding(.horizontal, 20).padding(.top, 28).padding(.bottom, 14)
+                Flow(spacing: 10) {
+                    AddPhotos { Chip(icon: "camera", text: "Photos & videos") }
+                    Button { nav.adding = true } label: { Chip(icon: "pencil", text: "From memory") }
+                    NavigationLink(value: Route.items(nil)) { Chip(icon: "list.bullet", text: "All items") }
+                    ShareLink(item: model.sharedURL()) { Chip(icon: "square.and.arrow.up", text: "Share list") }
                 }
-
-                if !model.photos.isEmpty {
-                    Section("Photos · \(model.photos.filter { $0.status == .done }.count) of \(model.photos.count) read on this iPhone") {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(alignment: .top, spacing: 12) {
-                                ForEach(model.photos) { p in PhotoCard(photo: p) }
-                            }
-                        }
-                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-                    }
-                }
-
-                Section("What you owned") {
+                .buttonStyle(.plain)
+                .padding(.horizontal, 20)
+                if model.busy { ProgressView().tint(Pal.ink).padding(20) }
+                if !rooms.isEmpty {
                     HStack {
-                        TextField("Mum’s Yamaha upright piano, living room", text: $line)
-                            .submitLabel(.done)
-                            .onSubmit(addLine)
-                        Button("Add", action: addLine).disabled(line.trimmingCharacters(in: .whitespaces).isEmpty || !model.deviceReady)
+                        SectionLabel(text: "Rooms")
+                        Spacer()
+                        NavigationLink("See all", value: Route.items(nil)).font(.subheadline).foregroundStyle(Pal.ink2)
                     }
-                    if let lineError { Text(lineError).font(.footnote).foregroundStyle(.red) }
-                }
-
-                ForEach(Room.allCases, id: \.self) { room in
-                    let its = model.items.filter { $0.room == room }
-                    if !its.isEmpty {
-                        Section {
-                            ForEach(its) { it in ItemRow(item: it) { pricing = it } }
-                        } header: {
-                            HStack {
-                                Text(room.rawValue.capitalized)
-                                Spacer()
-                                if its.contains(where: { $0.decision == .pending }) {
-                                    Button("Keep all") { for it in its where it.decision == .pending { model.update(it.key) { $0.decision = .keep } } }
-                                        .font(.caption.bold()).textCase(nil)
-                                }
+                    .padding(.horizontal, 20).padding(.top, 28).padding(.bottom, 14)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 14) {
+                            ForEach(rooms, id: \.self) { r in
+                                NavigationLink(value: Route.items(r)) { RoomCard(room: r) }.buttonStyle(.plain)
                             }
                         }
+                        .padding(.horizontal, 20).padding(.vertical, 6)
                     }
                 }
-
-                Section("Claim") {
-                    let pr = model.policyResult
-                    LabeledContent("Contents limit") {
-                        TextField("USD", value: $model.limit, format: .currency(code: "USD").precision(.fractionLength(0)))
-                            .multilineTextAlignment(.trailing).keyboardType(.numberPad)
-                            .onSubmit { model.save() }
+                if let last = model.photos.last(where: { $0.status == .done }) {
+                    SectionLabel(text: "Last read").padding(.horizontal, 20).padding(.top, 28).padding(.bottom, 14)
+                    NavigationLink(value: Route.photo(last.id)) {
+                        HStack(spacing: 14) {
+                            Thumb(id: last.id, size: 72, radius: 18)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(photoTitle(last)).font(.headline).foregroundStyle(Pal.ink).lineLimit(1)
+                                HStack(spacing: 6) { Tag(text: last.room.title); SourceTag(source: last.source ?? .onDevice, ms: last.ms) }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(12).card()
                     }
-                    Toggle("California total loss", isOn: $model.californiaTotalLoss).onChange(of: model.californiaTotalLoss) { model.save() }
-                    LabeledContent("Listed", value: pr.listed, format: .currency(code: "USD").precision(.fractionLength(0)))
-                    if model.californiaTotalLoss { LabeledContent("Paid without a list", value: pr.advance, format: .currency(code: "USD").precision(.fractionLength(0))) }
-                    LabeledContent("Your list unlocks") { Text(pr.unlocks, format: .currency(code: "USD").precision(.fractionLength(0))).font(.title3.bold()) }
-                    if pr.unpriced > 0 { Text("\(pr.unpriced) kept item\(pr.unpriced > 1 ? "s" : "") without a price").font(.footnote).foregroundStyle(.secondary) }
-                    ShareLink(item: model.exportURL()) { Label("Export list", systemImage: "square.and.arrow.up") }
+                    .buttonStyle(.plain).padding(.horizontal, 20)
                 }
+            }
+            .padding(.bottom, 28)
+        }
+        .background(Pal.page)
+        .toolbar(.hidden, for: .navigationBar)
+    }
 
-                Section("Where your data went") {
-                    LabeledContent("Read on this iPhone", value: "\(model.photos.filter { $0.status == .done }.count) photos")
-                    LabeledContent("Sent to cloud", value: ByteCountFormatter.string(fromByteCount: Int64(model.sent.reduce(0) { $0 + $1.bytes }), countStyle: .file))
-                    if model.sent.isEmpty { Text("No photo has left this iPhone").font(.footnote).foregroundStyle(.secondary) }
-                    ForEach(model.sent) { s in Text("\(s.what) · \(ByteCountFormatter.string(fromByteCount: Int64(s.bytes), countStyle: .file))").font(.footnote) }
-                    ShareLink(item: model.sharedURL()) { Label("Share list to another device", systemImage: "iphone.and.arrow.forward") }
-                    Button("Delete everything from this iPhone", role: .destructive) { confirmWipe = true }
+    @ViewBuilder private func hero(_ v: [Item]) -> some View {
+        let pr = model.policyResult
+        let pending = v.filter { $0.decision == .pending }.count
+        let kept = v.filter { $0.decision == .keep }.count
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Afterlist").font(.title3.weight(.semibold))
+                Spacer()
+                Button { nav.tab = .settings } label: {
+                    HStack(spacing: 6) {
+                        Circle().fill(model.deviceReady ? Color(Pal.hex(0x7DD3A3)) : .white.opacity(0.7)).frame(width: 8, height: 8)
+                        Text(shortModelState).font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(.black.opacity(0.24), in: .capsule).overlay(Capsule().stroke(.white.opacity(0.3)))
                 }
+                .accessibilityLabel("\(model.modelState). Settings")
             }
-            .navigationTitle("Afterlist")
-            .confirmationDialog("Delete every photo, item and price from this iPhone?", isPresented: $confirmWipe, titleVisibility: .visible) {
-                Button("Delete everything", role: .destructive) { model.wipe() }
+            Text("Your list unlocks").font(.body.weight(.medium)).padding(.top, 36)
+            Text(usd(pr.unlocks)).font(.system(size: 46, weight: .bold)).tracking(-1).minimumScaleFactor(0.6).lineLimit(1)
+            if model.californiaTotalLoss { Text("+ \(usd(pr.advance)) paid without a list").font(.subheadline) }
+            Group {
+                if pending > 0 { NavigationLink(value: Route.items(nil)) { Banner(badge: Text("\(pending)"), text: "\(plural(pending, "item")) to review") } }
+                else if v.isEmpty && model.photos.isEmpty { AddPhotos { Banner(badge: Image(systemName: "camera"), text: "Add photos of your home") } }
+                else { NavigationLink(value: Route.items(nil)) { Banner(badge: Image(systemName: "checkmark"), text: "Every item reviewed") } }
             }
-            .sheet(item: $pricing) { it in PriceSheet(item: it) }
+            .buttonStyle(.plain).padding(.top, 24)
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("\(plural(kept, "item")) listed").font(.title2.weight(.semibold))
+                    Label(pr.unpriced > 0 ? "\(pr.unpriced) without a price" : kept > 0 ? "All priced" : "Nothing kept yet", systemImage: "tag")
+                        .font(.subheadline).foregroundStyle(Pal.ink2)
+                }
+                .padding(20)
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text("Listed · limit \(usd(model.limit))").font(.caption).foregroundStyle(Pal.ink2)
+                        Text(usd(pr.listed)).font(.headline)
+                    }
+                    Spacer()
+                    ShareLink(item: model.exportURL()) { Label("Export list", systemImage: "square.and.arrow.down") }.buttonStyle(DarkPill())
+                }
+                .padding(.leading, 20).padding(.trailing, 10).padding(.vertical, 10)
+                .background(Pal.soft)
+            }
+            .foregroundStyle(Pal.ink)
+            .clipShape(.rect(cornerRadius: 28))
+            .card(28)
+            .padding(.top, 16)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 20).padding(.top, 12)
+        .background(alignment: .top) {
+            // Reaches up behind the status bar (and past it, for the pull-down bounce).
+            Warm().clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 36, bottomTrailingRadius: 36))
+                .padding(.top, -400).padding(.bottom, 70)
         }
     }
 
-    private func addLine() {
-        let l = line.trimmingCharacters(in: .whitespaces)
-        guard !l.isEmpty else { return }
-        lineError = nil
-        Task {
-            do { try await model.addSpoken(l); line = "" } catch { lineError = error.localizedDescription }
+    private var shortModelState: String {
+        if model.deviceReady { return "On-device ready" }
+        if model.modelState.localizedCaseInsensitiveContains("downloading") { return "Downloading model…" }
+        if model.modelState.localizedCaseInsensitiveContains("Apple Intelligence") { return "Apple Intelligence off" }
+        return "No on-device model"
+    }
+}
+
+/// Frosted strip on the warm header: a round badge, a line, a chevron.
+private struct Banner<B: View>: View {
+    let badge: B
+    let text: String
+    var body: some View {
+        HStack(spacing: 14) {
+            badge.font(.headline).foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(LinearGradient(colors: [Color(Pal.hex(0xF59A62)), Color(Pal.hex(0xD04A18))], startPoint: .topLeading, endPoint: .bottomTrailing), in: .circle)
+            Text(text).font(.body.weight(.medium)).foregroundStyle(Color(Pal.hex(0x1B1B1A)))
+            Spacer()
+            Image(systemName: "chevron.right").foregroundStyle(Color(Pal.hex(0x55534E))).padding(.trailing, 10)
+        }
+        .padding(6)
+        .background(.white.opacity(0.82), in: .capsule)
+        .overlay(Capsule().stroke(.white.opacity(0.6)))
+    }
+}
+
+/// A tall room card: its best photo, how many items, the room's name.
+private struct RoomCard: View {
+    @Environment(AppModel.self) private var model
+    let room: Room
+    var body: some View {
+        let ps = model.photos.filter { $0.room == room }
+        let n = model.view.filter { $0.room == room && $0.decision != .reject }.count
+        let cover = (ps.first { $0.status == .done } ?? ps.first).flatMap { model.image($0.id) }
+        ZStack(alignment: .bottomLeading) {
+            if let cover { Image(uiImage: cover).resizable().scaledToFill() } else { Warm() }
+            LinearGradient(stops: [.init(color: .clear, location: 0.45), .init(color: .black.opacity(0.6), location: 1)], startPoint: .top, endPoint: .bottom)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(room.title).font(.title3.weight(.semibold))
+                Text(plural(ps.count, "photo")).font(.footnote).opacity(0.85)
+            }
+            .foregroundStyle(.white).padding(16)
+        }
+        .frame(width: 188, height: 240)
+        .overlay(alignment: .topLeading) {
+            Text(plural(n, "item")).font(.footnote.weight(.medium)).foregroundStyle(Color(Pal.hex(0x1B1B1A)))
+                .padding(.horizontal, 12).padding(.vertical, 5).background(.white.opacity(0.88), in: .capsule).padding(14)
+        }
+        .clipShape(.rect(cornerRadius: 28))
+        .shadow(color: .black.opacity(0.12), radius: 12, y: 6)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct Thumb: View {
+    @Environment(AppModel.self) private var model
+    let id: String
+    var size: CGFloat = 100
+    var radius: CGFloat = 20
+    var body: some View {
+        Group {
+            if let img = model.image(id) { Image(uiImage: img).resizable().scaledToFill() } else { Pal.soft }
+        }
+        .frame(width: size, height: size).clipShape(.rect(cornerRadius: radius))
+        .accessibilityHidden(true)
+    }
+}
+
+func photoTitle(_ p: Photo) -> String {
+    let s = p.found.map(\.kind).joined(separator: ", ")
+    let t = s.isEmpty ? p.name : s
+    return t.prefix(1).uppercased() + t.dropFirst()
+}
+
+// MARK: - Photos
+
+struct PhotosView: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        let done = model.photos.filter { $0.status == .done && $0.source != .inCloud }.count
+        let inCloud = model.photos.filter { $0.status == .done && $0.source == .inCloud }.count
+        let unasked = model.cloudOffer ? model.unasked : []
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                if model.photos.isEmpty {
+                    VStack(spacing: 16) {
+                        Image(systemName: "photo.on.rectangle").font(.largeTitle).foregroundStyle(Pal.ink2)
+                        Text("No photos yet").font(.headline)
+                        AddPhotos { Label("Add photos and videos", systemImage: "camera") }.buttonStyle(DarkPill(wide: true))
+                    }
+                    .padding(24).frame(maxWidth: .infinity).card(28)
+                } else {
+                    Text("\(done) of \(model.photos.count) read on this iPhone" + (inCloud > 0 ? " · \(inCloud) in the cloud" : "")).font(.subheadline).foregroundStyle(Pal.ink2)
+                    if model.busy { ProgressView().tint(Pal.ink) }
+                    // With no on-device model, unread photos can be offered to the cloud again; it asks first.
+                    if !unasked.isEmpty {
+                        Button { model.askCloud(unasked) } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "cloud").foregroundStyle(Pal.ink2)
+                                Text("Scan \(plural(unasked.count, "unread photo")) in the cloud…").font(.body.weight(.medium)).foregroundStyle(Pal.ink)
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right").foregroundStyle(Pal.ink2)
+                            }
+                            .padding(16).card(24)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    ForEach(Room.allCases, id: \.self) { r in
+                        let ps = model.photos.filter { $0.room == r }
+                        if !ps.isEmpty {
+                            Text(r.title).font(.subheadline.weight(.semibold)).foregroundStyle(Pal.ink2).padding(.top, 8)
+                            ForEach(ps) { p in
+                                NavigationLink(value: Route.photo(p.id)) { PhotoRow(photo: p) }.buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(20)
+        }
+        .background(Pal.page)
+        .navigationTitle("Photos")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                AddPhotos { Image(systemName: "plus") }.accessibilityLabel("Add photos and videos")
+            }
         }
     }
 }
 
-struct PhotoCard: View {
+private struct PhotoRow: View {
+    let photo: Photo
+    var body: some View {
+        HStack(spacing: 14) {
+            Thumb(id: photo.id)
+                .overlay { if photo.status == .scanning { RoundedRectangle(cornerRadius: 20).stroke(Pal.device, lineWidth: 3) } }
+                .opacity(photo.status == .waiting ? 0.6 : 1)
+            VStack(alignment: .leading, spacing: 6) {
+                Tag(text: photo.room.title)
+                Text(photoTitle(photo)).font(.headline).foregroundStyle(Pal.ink).lineLimit(1)
+                PhotoStatus(photo: photo)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").foregroundStyle(Pal.ink2).padding(.trailing, 8)
+        }
+        .padding(8).card(26)
+    }
+}
+
+struct PhotoStatus: View {
     @Environment(AppModel.self) private var model
     let photo: Photo
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let img = model.image(photo.id) {
-                Image(uiImage: img).resizable().scaledToFill().frame(width: 180, height: 135).clipShape(.rect(cornerRadius: 8))
-                    .opacity(photo.status == .waiting ? 0.5 : 1)
-                    .overlay { if photo.status == .scanning { RoundedRectangle(cornerRadius: 8).stroke(deviceGreen, lineWidth: 3) } }
-                    .accessibilityHidden(true)
-            }
-            switch photo.status {
-            case .done: SourceTag(source: .onDevice, ms: photo.ms)
-            case .scanning: Text("Reading…").font(.caption.bold())
-            case .waiting: Text(model.deviceReady ? "Waiting" : "Needs on-device model").font(.caption).foregroundStyle(.secondary)
-            case .failed: Text("Not read: \(photo.error ?? "")").font(.caption).foregroundStyle(.red).lineLimit(2)
-            }
-            Menu(photo.room.rawValue.capitalized) {
-                ForEach(Room.allCases, id: \.self) { r in Button(r.rawValue.capitalized) { model.setRoom(photo.id, r) } }
-            }.font(.caption)
-            Text(photo.found.map { $0.count > 1 ? "\($0.kind) ×\($0.count)" : $0.kind }.joined(separator: ", "))
-                .font(.caption2).foregroundStyle(.secondary).lineLimit(4)
+        switch photo.status {
+        case .done: SourceTag(source: photo.source ?? .onDevice, ms: photo.ms)
+        case .scanning: Text("Reading…").font(.footnote.bold())
+        case .waiting: Text(model.deviceReady || model.hasCloudYes(photo.id) ? "Waiting" : model.cloudOffer ? "Not read: no on-device model" : "Needs on-device model").font(.footnote).foregroundStyle(Pal.ink2)
+        case .failed: Text("Not read: \(photo.error ?? "")").font(.footnote).foregroundStyle(Pal.failed).lineLimit(2)
         }
-        .frame(width: 180)
     }
 }
 
-struct ItemRow: View {
+struct PhotoDetail: View {
     @Environment(AppModel.self) private var model
-    let item: Item
-    let onPrice: () -> Void
-    @State private var manual = ""
+    let id: String
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(item.count > 1 ? "\(item.name.capitalized) ×\(item.count)" : item.name.capitalized).font(.body.bold())
-                Text(item.origin == .spoken ? "From memory" : "\(item.photoIds.count) photo\(item.photoIds.count > 1 ? "s" : "")\(item.devices.count > 1 ? " · \(item.devices.count) devices" : "")")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                if item.unitPrice != nil { Text(item.lineTotal, format: .currency(code: "USD").precision(.fractionLength(0))).bold().monospacedDigit() }
-            }
-            HStack {
-                Button("Keep") { model.update(item.key) { $0.decision = $0.decision == .keep ? .pending : .keep } }
-                    .buttonStyle(.borderedProminent).tint(item.decision == .keep ? .primary : .gray.opacity(0.3))
-                Button("Not ours") { model.update(item.key) { $0.decision = $0.decision == .reject ? .pending : .reject } }
-                    .buttonStyle(.bordered).tint(item.decision == .reject ? .red : .gray)
-                Spacer()
-                if item.decision == .keep {
-                    TextField("$", text: $manual).keyboardType(.decimalPad).frame(width: 70).textFieldStyle(.roundedBorder)
-                        .onSubmit { model.update(item.key) { $0.manualUsd = Double(manual) } }
-                    if !item.photoIds.isEmpty && Cloud.configured { Button(item.price == nil ? "Find model" : "Change", action: onPrice).buttonStyle(.bordered) }
-                }
-            }
-            .font(.subheadline)
-            if let p = item.price {
-                HStack(spacing: 6) {
-                    SourceTag(source: p.source)
-                    if let m = p.match { MatchTag(match: m) }
-                    let name = [p.make, p.model].filter { !$0.isEmpty }.joined(separator: " ")
-                    if let u = URL(string: p.url ?? p.sources.first?.uri ?? "") {
-                        Link(name.isEmpty ? item.name : name, destination: u).font(.caption.bold()).lineLimit(1)
-                    } else {
-                        Text(name.isEmpty ? item.name : name).font(.caption.bold()).lineLimit(1)
+        ScrollView {
+            if let p = model.photos.first(where: { $0.id == id }) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let img = model.image(p.id) {
+                        Image(uiImage: img).resizable().scaledToFit().clipShape(.rect(cornerRadius: 24)).accessibilityHidden(true)
                     }
-                    Text(p.usd, format: .currency(code: "USD").precision(.fractionLength(0))).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            if let objects = item.objects, objects.count > 1 || !(item.unsure ?? []).isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(Array(objects.enumerated()), id: \.offset) { n, o in
-                        VStack(spacing: 2) {
-                            SeenThumb(seen: o[0], label: "\(item.name) \(n + 1)")
-                            Text(o.count > 1 ? "in \(o.count) photos" : "1 photo").font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-            if let u = item.unsure?.first {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Same \(item.name)?").font(.subheadline.bold())
-                    HStack(spacing: 8) {
-                        SeenThumb(seen: u.a, label: item.name)
-                        SeenThumb(seen: u.b, label: item.name)
-                        Button("Same") { model.answer(u.a.id, u.b.id, same: true) }.buttonStyle(.bordered)
-                        Button("Different") { model.answer(u.a.id, u.b.id, same: false) }.buttonStyle(.bordered)
-                    }
-                }
-                .padding(8)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [4])))
-            }
-        }
-        .opacity(item.decision == .reject ? 0.5 : 1)
-        .buttonStyle(.borderless)
-        .onAppear { manual = item.manualUsd.map { String(Int($0)) } ?? "" }
-    }
-}
-
-/// A crop of where something was seen, cut on the iPhone.
-struct SeenThumb: View {
-    @Environment(AppModel.self) private var model
-    let seen: Seen
-    let label: String
-    var body: some View {
-        Group {
-            if let crop = crop() { Image(uiImage: crop).resizable().scaledToFill() } else { Color.secondary.opacity(0.2) }
-        }
-        .frame(width: 56, height: 56)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.4)))
-        .accessibilityLabel(label)
-    }
-    private func crop() -> UIImage? {
-        guard let cg = model.image(seen.photoId)?.cgImage else { return nil }
-        let W = Double(cg.width), H = Double(cg.height), b = seen.box
-        return cg.cropping(to: CGRect(x: b.x * W, y: b.y * H, width: b.w * W, height: b.h * H)).map(UIImage.init(cgImage:))
-    }
-}
-
-struct MatchTag: View {
-    let match: Price.Match
-    var body: some View {
-        Text(match == .exact ? "Exact" : "Comparable")
-            .font(.caption2.bold())
-            .padding(.horizontal, 6).padding(.vertical, 1)
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(match == .exact ? Color.primary : Color.secondary.opacity(0.5)))
-            .foregroundStyle(match == .exact ? .primary : .secondary)
-    }
-}
-
-/// The owner drags a box around one item. Printed text is read on the iPhone; only the crop and that text are sent.
-/// The cloud returns up to three products and the owner says which one it is, or that it is only close.
-struct PriceSheet: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    let item: Item
-    @State private var rect = CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
-    @State private var status = ""
-    @State private var sending = false
-    @State private var printed = ""
-    @State private var readSeq = 0
-    @State private var result: Cloud.Identified?
-
-    var image: UIImage? { item.photoIds.first.flatMap { model.image($0) } }
-
-    var crop: UIImage? {
-        guard let img = image, let cg = img.cgImage else { return nil }
-        let r = CGRect(x: rect.minX * CGFloat(cg.width), y: rect.minY * CGFloat(cg.height), width: rect.width * CGFloat(cg.width), height: rect.height * CGFloat(cg.height)).integral
-        return cg.cropping(to: r).map { UIImage(cgImage: $0) }
-    }
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if let img = image {
-                        Image(uiImage: img).resizable().scaledToFit()
-                            .overlay {
-                                GeometryReader { g in
-                                    let s = g.size
-                                    Path { p in
-                                        p.addRect(CGRect(origin: .zero, size: s))
-                                        p.addRect(CGRect(x: rect.minX * s.width, y: rect.minY * s.height, width: rect.width * s.width, height: rect.height * s.height))
-                                    }
-                                    .fill(.black.opacity(0.55), style: FillStyle(eoFill: true))
-                                    Rectangle().stroke(cloudBlue, lineWidth: 2)
-                                        .frame(width: rect.width * s.width, height: rect.height * s.height)
-                                        .position(x: rect.midX * s.width, y: rect.midY * s.height)
-                                    Color.clear.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 2)
-                                        .onChanged { v in
-                                            let a = CGPoint(x: v.startLocation.x / s.width, y: v.startLocation.y / s.height)
-                                            let b = CGPoint(x: min(max(v.location.x / s.width, 0), 1), y: min(max(v.location.y / s.height, 0), 1))
-                                            rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
-                                        }
-                                        .onEnded { _ in readPrinted() })
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 8) { Tag(text: p.room.title); PhotoStatus(photo: p) }
+                        Text(p.name).font(.title2.weight(.semibold)).lineLimit(2)
+                        if !p.found.isEmpty {
+                            Flow {
+                                ForEach(p.found, id: \.kind) { f in
+                                    Text(f.count > 1 ? "\(f.kind) ×\(f.count)" : f.kind).font(.subheadline)
+                                        .padding(.horizontal, 12).padding(.vertical, 6).overlay(Capsule().stroke(Pal.rule))
                                 }
                             }
-                    }
-                    HStack(alignment: .top, spacing: 16) {
-                        VStack(spacing: 4) {
-                            if let c = crop { Image(uiImage: c).resizable().scaledToFit().frame(width: 110, height: 110).background(.quaternary) }
-                            Text("Only this leaves your iPhone").font(.caption.bold()).foregroundStyle(cloudBlue)
                         }
-                        VStack(alignment: .leading, spacing: 8) {
-                            if !printed.isEmpty {
-                                HStack(spacing: 6) { SourceTag(source: .onDevice); Text("“\(printed)”").font(.subheadline) }
+                        HStack(spacing: 12) {
+                            Menu {
+                                ForEach(Room.allCases, id: \.self) { r in Button(r.title) { model.setRoom(p.id, r) } }
+                            } label: { Text("Room: \(p.room.title) ▾") }
+                            .buttonStyle(DarkPill(wide: true))
+                            NavigationLink(value: Route.items(p.room)) {
+                                Image(systemName: "list.bullet").font(.title3).foregroundStyle(Pal.ink).frame(width: 48, height: 48).card(24)
                             }
-                            Button(sending ? "Searching shops…" : "Find it") { send() }
-                                .buttonStyle(.borderedProminent).disabled(sending || rect.width < 0.05)
-                            if !status.isEmpty { Text(status).font(.subheadline.bold()) }
+                            .accessibilityLabel("Items in this room")
                         }
                     }
-                    if let r = result {
-                        ForEach(r.candidates) { c in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(alignment: .firstTextBaseline) {
-                                    if let u = URL(string: c.url), !c.url.isEmpty {
-                                        Link(c.name.isEmpty ? item.name : c.name, destination: u).font(.body.bold())
-                                    } else {
-                                        Text(c.name.isEmpty ? item.name : c.name).font(.body.bold())
-                                    }
-                                    Spacer()
-                                    Text(c.usd, format: .currency(code: "USD").precision(.fractionLength(0))).bold().monospacedDigit()
-                                }
-                                if !c.why.isEmpty { Text(c.why).font(.subheadline).foregroundStyle(.secondary) }
-                                HStack {
-                                    Button("This one") { choose(c, .exact, r) }.buttonStyle(.borderedProminent)
-                                    Button("Close enough") { choose(c, .close, r) }.buttonStyle(.bordered)
-                                }
-                            }
-                            .padding(12)
-                            .background(.background.secondary, in: .rect(cornerRadius: 10))
-                        }
-                        HStack { Spacer(); Button("None of these") { dismiss() }.foregroundStyle(.secondary) }
-                    }
+                    .padding(.horizontal, 10).padding(.bottom, 10)
                 }
-                .padding()
+                .padding(10).card(32).padding(20)
             }
-            .navigationTitle(item.name.capitalized)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Close") { dismiss() } }
-            .task { readPrinted() }
         }
-    }
-
-    private func readPrinted() {
-        guard let c = crop else { return }
-        printed = ""
-        readSeq += 1
-        let seq = readSeq
-        Task {
-            let text = await LabelReader.read(c)
-            if seq == readSeq { printed = text }
-        }
-    }
-
-    private func choose(_ c: Candidate, _ match: Price.Match, _ r: Cloud.Identified) {
-        model.choose(item.key, c, match, from: r)
-        dismiss()
-    }
-
-    private func send() {
-        guard let c = crop else { return }
-        sending = true
-        status = ""
-        result = nil
-        Task {
-            defer { sending = false }
-            do { result = try await model.identify(item.key, crop: c, printed: printed) }
-            catch { status = "Nothing found: \(error.localizedDescription)" }
-        }
+        .pushed("Photo")
     }
 }

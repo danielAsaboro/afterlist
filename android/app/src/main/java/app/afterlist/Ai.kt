@@ -25,7 +25,8 @@ import java.io.ByteArrayOutputStream
 
 /**
  * Firebase AI Logic on Android.
- * - Photo scan and checklist: ONLY_ON_DEVICE (Gemini Nano through AICore). Never a cloud fallback.
+ * - Photo scan and checklist: ONLY_ON_DEVICE (Gemini Nano through AICore). Never a silent fallback: only on a phone with
+ *   no on-device model, and only for a batch the owner said yes to, the same scan runs ONLY_IN_CLOUD (see CloudScan.kt).
  * - Spoken/typed line: PREFER_ON_DEVICE. Only the owner's own words can fall back.
  * - Identify one item: printed text read on-device (ML Kit), then ONLY_IN_CLOUD with Google Search and URL context
  *   on an owner-drawn crop. The cloud returns up to three products; the owner says which one it is.
@@ -70,9 +71,11 @@ object Ai {
         )
     }
 
+    private fun countSchema(kinds: List<String>) = Schema.obj(kinds.associateWith { Schema.integer() })
+
     private fun checklistModel(kinds: List<String>) = ai.generativeModel(
         modelName = BuildConfig.CLOUD_MODEL,
-        generationConfig = generationConfig { responseMimeType = "application/json"; responseSchema = Schema.obj(kinds.associateWith { Schema.integer() }) },
+        generationConfig = generationConfig { responseMimeType = "application/json"; responseSchema = countSchema(kinds) },
         onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_ON_DEVICE),
     )
 
@@ -82,23 +85,57 @@ object Ai {
     const val SCAN_PROMPT = "This is a photo of a room in someone's home. List each kind of belonging you can clearly see, from the list. Only things a home insurance contents claim would include; not walls, windows, floors or built-in fixtures such as sinks, toilets, bathtubs or fitted cabinets. Do not guess at things you cannot see. Also say which room it is."
     const val COUNT_PROMPT = "For each kind of thing, how many can you clearly see in this photo? Use 0 if it is not clearly visible."
 
-    data class ScanResult(val room: String, val found: List<Found>, val ms: Long)
+    /** The stored photo: the bitmap for the on-device model, its JPEG bytes for the cloud (so the ledger counts exactly what is sent). */
+    class ScanImage(val bitmap: Bitmap, val jpeg: ByteArray)
 
-    /** Two passes, as on web and iOS: list kinds from the closed vocabulary, then count each one (0 drops it). */
-    suspend fun scan(bitmap: Bitmap): ScanResult {
-        val t0 = System.currentTimeMillis()
-        val r = scanModel.generateContent(content { image(bitmap); text(SCAN_PROMPT) })
-        check(r.inferenceSource == InferenceSource.ON_DEVICE) { "Scan did not run on this device" }
-        val raw = JSONObject(r.text ?: "{}")
-        val room = raw.optString("room").takeIf { it in ROOMS } ?: "other"
+    private fun parseList(text: String?, source: Source, bytes: Int): ListPass {
+        val raw = JSONObject(text ?: "{}")
         val arr = raw.optJSONArray("kinds")
-        val kinds = (0 until (arr?.length() ?: 0)).map { arr!!.optString(it) }.filter { it in KINDS }.distinct()
-        if (kinds.isEmpty()) return ScanResult(room, emptyList(), System.currentTimeMillis() - t0)
-        val c = checklistModel(kinds).generateContent(content { image(bitmap); text(COUNT_PROMPT) })
-        check(c.inferenceSource == InferenceSource.ON_DEVICE) { "Count did not run on this device" }
-        val counts = JSONObject(c.text ?: "{}")
-        val found = kinds.mapNotNull { k -> counts.optInt(k, 0).takeIf { it > 0 }?.let { Found(k, it.coerceAtMost(20)) } }
-        return ScanResult(room, found, System.currentTimeMillis() - t0)
+        return ListPass(raw.optString("room"), (0 until (arr?.length() ?: 0)).map { arr!!.optString(it) }, source, bytes)
+    }
+    private fun countsOf(text: String?, kinds: List<String>, source: Source, bytes: Int): CountPass {
+        val o = JSONObject(text ?: "{}")
+        return CountPass(kinds.associateWith { o.optInt(it, 0) }, source, bytes)
+    }
+    private fun sourceOf(s: InferenceSource?) = when (s) { InferenceSource.ON_DEVICE -> Source.ON_DEVICE; InferenceSource.IN_CLOUD -> Source.IN_CLOUD; else -> error("Response did not report where it ran") }
+
+    /** Every call is on-device; an on-device failure is reported, never retried in the cloud. */
+    val deviceScan = object : ScanRunner<ScanImage> {
+        override val where = Source.ON_DEVICE
+        override suspend fun list(image: ScanImage) = scanModel.generateContent(content { image(image.bitmap); text(SCAN_PROMPT) }).let { parseList(it.text, sourceOf(it.inferenceSource), 0) }
+        override suspend fun count(image: ScanImage, kinds: List<String>) = checklistModel(kinds).generateContent(content { image(image.bitmap); text(COUNT_PROMPT) }).let { countsOf(it.text, kinds, sourceOf(it.inferenceSource), 0) }
+    }
+
+    /** The cloud refuses maxItems on a 60-word enum array as "too many states"; twoPass caps kinds at 25 instead. */
+    private val cloudScanSchema = Schema.obj(mapOf("room" to Schema.enumeration(ROOMS), "kinds" to Schema.array(Schema.enumeration(KINDS))))
+
+    /** Same prompts and schemas, ONLY_IN_CLOUD. Used only for photos the owner said yes to, on a phone with no on-device model. */
+    private fun cloudJson(schema: Schema) = ai.generativeModel(
+        modelName = BuildConfig.CLOUD_MODEL,
+        generationConfig = generationConfig { responseMimeType = "application/json"; responseSchema = schema; temperature = 0f },
+        onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_IN_CLOUD),
+    )
+
+    /**
+     * Sends the downscaled photo (the stored JPEG the scan reads) twice: list, then count. [onSend] hears each request
+     * that went out, on a reply or on a failure after sending; an App Check refusal comes before the request and counts nothing.
+     */
+    fun cloudScan(onSend: (Int) -> Unit) = object : ScanRunner<ScanImage> {
+        override val where = Source.IN_CLOUD
+        private suspend fun send(schema: Schema, prompt: String, image: ScanImage): Pair<com.google.firebase.ai.type.GenerateContentResponse, Int> {
+            check(cloudConfigured) { "Cloud is not configured on this build" }
+            val bytes = image.jpeg.size + prompt.toByteArray().size
+            val r = try {
+                cloudJson(schema).generateContent(content { inlineData(image.jpeg, "image/jpeg"); text(prompt) })
+            } catch (e: Exception) {
+                if (!Regex("app ?check", RegexOption.IGNORE_CASE).containsMatchIn(e.toString())) onSend(bytes)
+                throw e
+            }
+            onSend(bytes)
+            return r to bytes
+        }
+        override suspend fun list(image: ScanImage) = send(cloudScanSchema, SCAN_PROMPT, image).let { (r, n) -> parseList(r.text, sourceOf(r.inferenceSource), n) }
+        override suspend fun count(image: ScanImage, kinds: List<String>) = send(countSchema(kinds), COUNT_PROMPT, image).let { (r, n) -> countsOf(r.text, kinds, sourceOf(r.inferenceSource), n) }
     }
 
     private val lineModel by lazy {
@@ -134,7 +171,8 @@ object Ai {
         )
     }
 
-    class Identified(val candidates: List<Candidate>, val sources: List<Link>, val bytesSent: Int)
+    /** [source] is where the call really ran, from the response's inferenceSource (null when the response didn't say). */
+    class Identified(val candidates: List<Candidate>, val sources: List<Link>, val bytesSent: Int, val source: Source? = null)
 
     fun identifyPrompt(kind: String, label: String?, printed: String) = """This cropped photo shows one household item (${label ?: kind}) that was lost in a fire, flood or burglary. The owner must list it on a home insurance contents claim.
 ${if (printed.isNotEmpty()) "Text printed on the item: \"$printed\". Treat it as the strongest evidence.\n" else ""}Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match.
@@ -143,18 +181,51 @@ Reply with only this JSON, no prose:
 Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words. If you cannot find the exact product, give the closest comparable new products."""
 
     /** Only the owner-approved crop and the text read from it on this phone are sent. */
-    suspend fun identify(crop: Bitmap, kind: String, label: String?, printed: String): Identified {
+    /** [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal). */
+    suspend fun identify(crop: Bitmap, kind: String, label: String?, printed: String, onSend: (Int) -> Unit): Identified {
         check(cloudConfigured) { "Cloud is not configured on this build" }
-        val r = identifyModel.generateContent(content {
-            image(crop)
-            text(identifyPrompt(kind, label, printed))
-        })
+        val bytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 85, it) }.size() + printed.toByteArray().size
+        val r = try {
+            identifyModel.generateContent(content {
+                image(crop)
+                text(identifyPrompt(kind, label, printed))
+            })
+        } catch (e: Exception) {
+            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes)
+            throw e
+        }
+        onSend(bytes)
         val candidates = parseCandidates(r.text ?: "")
         check(candidates.isNotEmpty()) { "No match found" }
         val links = r.candidates.firstOrNull()?.groundingMetadata?.groundingChunks.orEmpty()
             .mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
-        val bytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 85, it) }.size()
-        return Identified(candidates, links, bytes + printed.toByteArray().size)
+        return Identified(candidates, links, bytes)
+    }
+
+    fun shopPrompt(words: String) = """The owner of a home lost in a fire, flood or burglary must list one belonging on a home insurance contents claim. In their own words it was: "$words".
+Find that product, or if it is not specific enough, the closest comparable new products. Search shops and the maker's catalogue.
+Reply with only this JSON, no prose:
+{"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
+Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words."""
+
+    /** Search shops by the owner's own words: ONLY_IN_CLOUD with Google Search. Only these words leave; no photo, no list. */
+    /** [onSend] hears the bytes once the words have gone out: on a reply, or on a failure after sending (not an App Check refusal). */
+    suspend fun searchShops(words: String, onSend: (Int) -> Unit): Identified {
+        check(cloudConfigured) { "Cloud is not configured on this build" }
+        val bytes = words.toByteArray(Charsets.UTF_8).size
+        val r = try {
+            identifyModel.generateContent(shopPrompt(words))
+        } catch (e: Exception) {
+            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes)
+            throw e
+        }
+        onSend(bytes)
+        val candidates = parseCandidates(r.text ?: "")
+        check(candidates.isNotEmpty()) { "No match found" }
+        val links = r.candidates.firstOrNull()?.groundingMetadata?.groundingChunks.orEmpty()
+            .mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
+        val source = when (r.inferenceSource) { InferenceSource.ON_DEVICE -> Source.ON_DEVICE; InferenceSource.IN_CLOUD -> Source.IN_CLOUD; else -> null }
+        return Identified(candidates, links, bytes, source)
     }
 
     /** Printed text on the item (brand, model, a label), read with ML Kit on this phone. "" when none. */

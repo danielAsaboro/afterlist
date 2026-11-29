@@ -1,21 +1,29 @@
 import '@fontsource/atkinson-hyperlegible-next/400.css';
 import '@fontsource/atkinson-hyperlegible-next/700.css';
 import './style.css';
-import { availability, cloudConfigured, identifyItem, initializeDeviceModel, parseLine, readLabel, scanPhoto, type Availability, type Candidate, type Identified } from './firebase';
+import { availability, cloudConfigured, cloudScan, deviceScan, identifyItem, initializeDeviceModel, parseLine, readLabel, searchShops, cloudError, type Availability, type Candidate, type Identified } from './firebase';
+import { CloudConsent, scanGated } from './cloudscan';
 import { combine, itemKey, lineTotal, mergeItems, parseShared, policy, toCsv, toShared, unitPrice, type Item, type Photo, type Seen } from './inventory';
 import { pairKey } from './group';
 import { cropToJpeg, imageFileToJpeg, videoFrames } from './media';
 import { ROOMS, isKind, type Room } from './vocab';
 import { load, save } from './store';
+import { icon, type IconName } from './icons';
+import { labelFrom, parseQuery, searchItems, shopWords } from './search';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-const el = <K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, unknown> = {}, ...kids: (Node | string | null | false)[]): HTMLElementTagNameMap[K] => {
+type Kid = Node | string | null | false | undefined;
+const el = <K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, unknown> = {}, ...kids: Kid[]): HTMLElementTagNameMap[K] => {
   const e = Object.assign(document.createElement(tag), props) as HTMLElementTagNameMap[K];
   for (const k of kids) if (k) e.append(k);
   return e;
 };
+/** Sets attributes (aria-*, data-*) that aren't element properties. */
+const attrs = <E extends Element>(e: E, a: Record<string, string>) => { for (const [k, v] of Object.entries(a)) e.setAttribute(k, v); return e; };
 const usd = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
-const bytes = (n: number) => (n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(1)} KB`);
+const bytes = (n: number) => (n < 1024 ? `${n} bytes` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const announce = (s: string) => { $('announcer').textContent = s; };
 
 const DEVICE = (navigator as unknown as { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile ? 'This phone' : 'This laptop';
@@ -33,53 +41,96 @@ const base64ById = new Map<string, string>();
 let answers: Record<string, boolean> = {};
 const remerge = () => { items = mergeItems(photos, items, answers); };
 const sent: { what: string; bytes: number }[] = [];
+/** Bytes handed to the household's own devices over the same Wi-Fi link: never through a server. */
+const handed: { to: string; bytes: number }[] = [];
+/** What other devices call this one; the owner can change it when connecting. */
+let myName = DEVICE === 'This phone' ? 'Phone' : 'Laptop';
 let seq = 0;
+/** The policy the list is for. Kept on this device only: never exported or sent. */
+let limit = '150000';
+let ca = false;
+let household = '';
+let insurer = '';
+let policyNumber = '';
+const policyNow = () => policy(view(), Number(limit.replace(/[^0-9.]/g, '')) || 0, ca);
 
 // ---------- on-device model ----------
 let deviceReady = false;
-function setModel(state: Availability | 'error', detail = '') {
+let model: Availability | 'error' | 'checking' = 'checking';
+let modelDetail = '';
+let modelProgress = 0;
+const modelText = () => ({
+  checking: 'Checking on-device model…',
+  unavailable: cloudConfigured ? 'No on-device model in this browser: photos are read in the cloud only if you say yes' : 'No on-device model in this browser: photos can’t be read',
+  downloadable: 'On-device model not downloaded',
+  downloading: `Downloading on-device model…${modelProgress ? ` ${Math.round(modelProgress * 100)}%` : ''}`,
+  available: 'On-device model ready',
+  error: `On-device model error: ${modelDetail}`,
+})[model];
+const modelShort = () => ({ checking: 'Checking model…', unavailable: 'No on-device model', downloadable: 'Model not downloaded', downloading: 'Downloading model…', available: 'On-device ready', error: 'Model error' })[model];
+function setModel(state: typeof model, detail = '') {
+  model = state;
+  modelDetail = detail;
   deviceReady = state === 'available';
-  $('model-download').hidden = state !== 'downloadable';
-  $('model-progress').hidden = state !== 'downloading';
-  $('model-state').textContent = {
-    unavailable: 'No on-device model in this browser: photos can’t be read',
-    downloadable: 'On-device model not downloaded',
-    downloading: 'Downloading on-device model…',
-    available: 'On-device model ready',
-    error: `On-device model error: ${detail}`,
-  }[state];
-  $('model').dataset.state = state;
+  render();
 }
 async function checkModel() {
   try { setModel(await availability()); } catch (e) { setModel('error', (e as Error).message); }
 }
-$('model-download').addEventListener('click', async () => {
+/** Only on a user gesture (the Download button), never on load. */
+async function downloadModel() {
+  modelProgress = 0;
   setModel('downloading');
   try {
     await initializeDeviceModel((f) => {
-      ($('model-progress') as HTMLProgressElement).value = f;
-      $('model-state').textContent = `Downloading on-device model… ${Math.round(f * 100)}%`;
+      modelProgress = f;
+      const bar = document.getElementById('model-progress') as HTMLProgressElement | null;
+      if (bar) bar.value = f;
+      const text = document.getElementById('model-state');
+      if (text) text.textContent = modelText();
     });
     await checkModel();
     pump();
   } catch (e) { setModel('error', (e as Error).message); }
-});
+}
+
+// ---------- cloud scan: only with no on-device model, only on a yes for that batch ----------
+/** The owner's yes, per batch. In memory only: never saved, never assumed for the next batch. */
+const consent = new CloudConsent();
+const noDeviceModel = () => model === 'unavailable';
+const cloudOffer = () => noDeviceModel() && cloudConfigured;
+/** Photos still waiting that the owner hasn't said yes to; with no model they wait until asked again. */
+const unasked = () => photos.filter((p) => p.status === 'waiting' && !consent.has(p.id));
+const cloudDlg = $<HTMLDialogElement>('cloud-dlg');
+let asking: ((yes: boolean) => void) | null = null;
+cloudDlg.addEventListener('close', () => { asking?.(cloudDlg.returnValue === 'yes'); asking = null; });
+/** Asks before anything leaves; Not now (or Escape) sends nothing. */
+async function askCloud(ids: string[]) {
+  if (!ids.length || !cloudOffer() || cloudDlg.open) return;
+  const n = ids.length;
+  $('cloud-title').textContent = n === 1 ? 'Scan this photo in the cloud?' : 'Scan these photos in the cloud?';
+  $('cloud-body').textContent = `This device can’t read photos by itself. If you continue, a smaller copy of ${n === 1 ? 'this photo' : `each of these ${n} photos`} is sent to Google (Firebase AI Logic, Gemini) to list the items, then the copies are discarded by the app. It’s optional: you can skip this and type or speak items instead.`;
+  $('cloud-yes').textContent = `Scan ${plural(n, 'photo')} in the cloud`;
+  cloudDlg.returnValue = '';
+  const yes = await new Promise<boolean>((resolve) => { asking = resolve; cloudDlg.showModal(); });
+  if (yes) { consent.grant(ids); announce(`Scanning ${plural(n, 'photo')} in the cloud.`); }
+  render();
+  pump();
+}
 
 // ---------- adding photos ----------
 const fileInput = $<HTMLInputElement>('file');
+const pickPhotos = () => fileInput.click();
 fileInput.addEventListener('change', () => { void addFiles([...(fileInput.files ?? [])]); fileInput.value = ''; });
-const drop = $('drop');
-for (const t of [drop, document.body]) {
-  t.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
-  t.addEventListener('dragleave', () => drop.classList.remove('over'));
-  t.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); void addFiles([...((e as DragEvent).dataTransfer?.files ?? [])]); });
-}
+// Drop photos anywhere on the page.
+document.body.addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('over'); });
+document.body.addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('over'); });
+document.body.addEventListener('drop', (e) => { e.preventDefault(); document.body.classList.remove('over'); void addFiles([...((e as DragEvent).dataTransfer?.files ?? [])]); });
 
 async function addFiles(files: File[]) {
   const usable = files.filter((f) => /^image\/(jpeg|png|webp)$/.test(f.type) || f.type.startsWith('video/'));
   if (!usable.length) return;
-  $('open').hidden = true;
-  $('work').hidden = false;
+  const before = new Set(photos.map((p) => p.id));
   for (const f of usable) {
     try {
       if (f.type.startsWith('video/')) {
@@ -97,22 +148,30 @@ async function addFiles(files: File[]) {
       photos.push({ id: `p${++seq}`, name: f.name, url: '', room: 'other', device: DEVICE, status: 'failed', error: (e as Error).message, found: [] });
     }
   }
+  announce(`Added ${plural(usable.length, 'file')}.`);
   render();
   pump();
+  // This batch only. Earlier photos the owner said Not now to stay unread until asked from Photos.
+  if (cloudOffer()) void askCloud(photos.filter((p) => !before.has(p.id) && p.status === 'waiting').map((p) => p.id));
 }
 
-// ---------- scan queue: one photo at a time, on this device only ----------
+// ---------- scan queue: one photo at a time, on this device; in the cloud only on the owner's yes ----------
 let scanning = false;
 const roomSetByUser = new Set<string>();
+const next = () => photos.find((x) => x.status === 'waiting' && (deviceReady || consent.has(x.id)));
 async function pump() {
-  if (scanning || !deviceReady) return render();
+  if (scanning) return render();
   scanning = true;
   try {
-    for (let p = photos.find((x) => x.status === 'waiting'); p; p = photos.find((x) => x.status === 'waiting')) {
+    for (let p = next(); p; p = next()) {
       p.status = 'scanning';
       render();
       try {
-        const r = await scanPhoto(base64ById.get(p.id)!);
+        // Every cloud byte is counted as it is sent, on one ledger line per photo.
+        let line: { what: string; bytes: number } | null = null;
+        const name = p.name;
+        const onSend = (n: number) => { if (!line) sent.push((line = { what: `Photo “${name}”, smaller copy, to scan`, bytes: 0 })); line.bytes += n; };
+        const r = await scanGated(p.id, base64ById.get(p.id)!, { deviceReady, noDeviceModel: noDeviceModel(), consent, device: deviceScan, cloud: cloudScan(onSend) });
         Object.assign(p, { status: 'done', ms: r.ms, source: r.source, found: r.found });
         if (!roomSetByUser.has(p.id)) p.room = r.room;
         // Boxes and embeddings to tell objects apart across photos; a failure only loses the grouping.
@@ -126,17 +185,23 @@ async function pump() {
   } finally {
     scanning = false;
   }
-  const done = photos.filter((p) => p.status === 'done').length;
-  announce(`${done} photos read on this device. ${items.length} things found.`);
+  const done = photos.filter((p) => p.status === 'done');
+  const inCloud = done.filter((p) => p.source === 'in_cloud').length;
+  announce(`${done.length - inCloud} photos read on this device${inCloud ? `, ${inCloud} in the cloud` : ''}. ${items.length} things found.`);
 }
 
-// ---------- spoken or typed ----------
+// ---------- spoken or typed, in a sheet ----------
+const sayDlg = $<HTMLDialogElement>('say-dlg');
 const sayInput = $<HTMLInputElement>('say-input');
+function openSay() { $('say-error').textContent = ''; sayDlg.showModal(); sayInput.focus(); }
+$('say-close').addEventListener('click', () => sayDlg.close());
+sayDlg.addEventListener('click', (e) => { if (e.target === sayDlg) sayDlg.close(); }); // click on the backdrop
 $('say').addEventListener('submit', async (e) => {
   e.preventDefault();
   const line = sayInput.value.trim();
   if (!line) return;
   sayInput.disabled = true;
+  $('say-error').textContent = '';
   try {
     const r = await parseLine(line, false);
     const kind = isKind(r.kind) ? r.kind : 'other';
@@ -144,50 +209,194 @@ $('say').addEventListener('submit', async (e) => {
     items = mergeItems(photos, [...items.filter((i) => i.key !== key), { key, room: r.room, kind, label: r.name, count: r.count, photoIds: [], devices: [DEVICE], confirmed: true, decision: 'keep', origin: 'spoken' }], answers);
     if (r.bytesSent) sent.push({ what: `Your words: “${line}”`, bytes: r.bytesSent });
     sayInput.value = '';
+    sayDlg.close();
     announce(`Added ${r.name} to ${r.room}.`);
   } catch (err) {
-    announce(`Couldn’t add that: ${(err as Error).message}`);
+    $('say-error').textContent = `Couldn’t add that: ${(err as Error).message}`;
   } finally {
     sayInput.disabled = false;
-    sayInput.focus();
+    if (sayDlg.open) sayInput.focus();
     render();
   }
 });
 
-// Chrome's on-device speech recognition (processLocally). Hidden when the browser can't do it locally.
+// Chrome's on-device speech recognition (processLocally). Mic buttons are hidden when the browser can't do it locally.
 type SR = { lang: string; interimResults: boolean; processLocally?: boolean; start(): void; stop(): void; onresult: ((e: { results: { 0: { transcript: string } }[] }) => void) | null; onend: (() => void) | null; onerror: ((e: { error: string }) => void) | null };
 const SRCtor = (globalThis as unknown as { SpeechRecognition?: { new (): SR; available?: (o: unknown) => Promise<string>; install?: (o: unknown) => Promise<boolean> } }).SpeechRecognition;
 const SR_OPTS = { langs: ['en-US'], processLocally: true };
 let speechReady = false;
+/** True when speech works here, or can be installed on the first press (a user gesture). */
+let speechOffered = false;
 (async () => {
   if (!SRCtor?.available) return;
   try {
     const a = await SRCtor.available(SR_OPTS);
     speechReady = a === 'available';
-    // Downloadable: the speech model installs on the first press (needs a user gesture).
-    if (speechReady || (a === 'downloadable' && SRCtor.install)) $('mic').hidden = false;
+    speechOffered = speechReady || (a === 'downloadable' && Boolean(SRCtor.install));
+    $('mic').hidden = !speechOffered;
+    if (speechOffered) render();
   } catch { /* stays hidden */ }
 })();
-$('mic').addEventListener('click', async () => {
-  if (!SRCtor) return;
-  const mic = $('mic');
+/** Listens once, on this device, and hands the words over. The button shows it is listening (aria-pressed). */
+async function listen(mic: HTMLElement, onText: (text: string) => void) {
+  if (!SRCtor || mic.getAttribute('aria-pressed') === 'true') return;
   if (!speechReady) {
     mic.setAttribute('aria-disabled', 'true');
     announce('Installing on-device speech…');
     try { speechReady = Boolean(await SRCtor.install?.(SR_OPTS)); } catch { speechReady = false; }
     mic.removeAttribute('aria-disabled');
-    if (!speechReady) return announce('On-device speech is not available.');
+    if (!speechReady) return announce('On-device speech is not available. Type instead.');
   }
   const rec = new SRCtor();
   rec.lang = 'en-US';
   rec.interimResults = false;
   rec.processLocally = true;
+  let heard = '';
   mic.setAttribute('aria-pressed', 'true');
-  rec.onresult = (e) => { sayInput.value = e.results[0][0].transcript; };
-  rec.onerror = (e) => announce(`Speech: ${e.error}`);
-  rec.onend = () => { mic.setAttribute('aria-pressed', 'false'); if (sayInput.value) $<HTMLFormElement>('say').requestSubmit(); };
+  announce('Listening…');
+  rec.onresult = (e) => { heard = e.results[0][0].transcript; };
+  rec.onerror = (e) => announce(e.error === 'no-speech' ? 'Didn’t hear anything. Try again or type.' : `Speech: ${e.error}`);
+  rec.onend = () => { mic.setAttribute('aria-pressed', 'false'); if (heard) onText(heard); };
   rec.start();
+}
+$('mic').addEventListener('click', () => void listen($('mic'), (t) => { sayInput.value = t; $<HTMLFormElement>('say').requestSubmit(); }));
+
+// ---------- search: the household's own list on this device; shops in the cloud only on a yes ----------
+let query = '';
+/**
+ * A search field with a mic. [onChange] redraws only the results, so the field, its caret and the
+ * screen reader's place stay put while typing.
+ */
+function searchBox(onChange: () => void, id: string) {
+  const input = el('input', { type: 'search', id, value: query, placeholder: 'Search your items', autocomplete: 'off', enterKeyHint: 'search' });
+  input.dataset.k = id;
+  input.setAttribute('aria-describedby', `${id}-count`);
+  const set = (v: string) => { query = v; onChange(); };
+  input.addEventListener('input', () => set(input.value));
+  const mic = round('mic', 'Speak to search', () => void listen(mic, (t) => { input.value = t; set(t); input.focus(); }));
+  mic.setAttribute('aria-pressed', 'false');
+  mic.hidden = !speechOffered;
+  const form = el('form', { className: 'search' },
+    el('label', { htmlFor: id, className: 'visually-hidden' }, 'Search your items'),
+    el('span', { className: 'search-field' }, icon('search', 20), input), mic);
+  form.setAttribute('role', 'search');
+  form.addEventListener('submit', (e) => { e.preventDefault(); input.blur(); onChange(); });
+  return form;
+}
+/** "3 items match" for the field's description and the live region. */
+const matchText = (n: number) => (query.trim() ? (n ? `${plural(n, 'item')} ${n === 1 ? 'matches' : 'match'} “${query.trim()}”` : `Nothing on your list matches “${query.trim()}”`) : '');
+let lastAnnounced = '';
+let announceTimer = 0;
+/** Announced after a pause in typing, not on every key. */
+function announceMatches(n: number) {
+  clearTimeout(announceTimer);
+  announceTimer = window.setTimeout(() => { const t = matchText(n); if (t && t !== lastAnnounced) announce((lastAnnounced = t)); }, 700);
+}
+
+/** One search result: where it is, and a link to the photo it was seen in (or its room). */
+function hitRow(it: Item) {
+  const name = it.label ?? it.kind;
+  const p = photos.find((x) => it.photoIds.includes(x.id));
+  const href = p ? `#/photo/${encodeURIComponent(p.id)}` : `#/items/${encodeURIComponent(it.room)}`;
+  const seen = p ? plural(it.photoIds.length, 'photo') : it.origin === 'spoken' ? 'From memory' : it.origin === 'shared' ? `From ${it.devices.join(', ')}` : 'No photo here';
+  const a = el('a', { href, className: 'card row-card' },
+    p?.url ? el('img', { src: p.url, alt: '', className: 'row-thumb small' }) : el('span', { className: 'row-thumb small icon-thumb' }, icon(it.origin === 'spoken' ? 'pen' : 'list', 22)),
+    el('span', { className: 'row-body' },
+      el('strong', { className: 'ellipsis' }, it.count > 1 ? `${name} ×${it.count}` : name),
+      el('span', { className: 'tags' }, roomTag(it.room), el('span', { className: 'muted' }, it.decision === 'reject' ? 'Not ours' : seen))),
+    icon('chevron'));
+  a.setAttribute('aria-label', `${name}, ${it.room}, ${seen.toLowerCase()}${it.decision === 'reject' ? ', marked not ours' : ''}. Open ${p ? 'photo' : 'room'}`);
+  return a;
+}
+
+/** Search shops for the owner's words: opens a sheet that shows the words before anything is sent. */
+function shopsButton() {
+  const words = shopWords(query);
+  if (!words) return null;
+  if (!cloudConfigured) return el('p', { className: 'muted' }, 'Cloud not configured: searching shops is off.');
+  return button(withIcon('cloud', `Search shops for “${words}”…`), () => openFind(words), 'wide shops', 'shops');
+}
+
+const findDlg = $<HTMLDialogElement>('find-dlg');
+const findFor = $<HTMLSelectElement>('find-for');
+let finding: { words: string; targets: Item[] } | null = null;
+function openFind(words: string) {
+  const targets = searchItems(words, view()).filter((h) => h.item.decision !== 'reject').map((h) => h.item).slice(0, 5);
+  finding = { words, targets };
+  $('find-words').textContent = `“${words}”`;
+  $('find-result').textContent = '';
+  $('find-candidates').replaceChildren();
+  $('find-search').replaceChildren();
+  const pq = parseQuery(words);
+  findFor.replaceChildren(
+    ...targets.map((t, n) => el('option', { value: String(n) }, `${t.label ?? t.kind} · ${cap(t.room)}`)),
+    el('option', { value: 'new' }, `New item: ${labelFrom(words)} · ${cap(pq.room ?? 'other')}`));
+  $('find-send').hidden = false;
+  findDlg.showModal();
+}
+$('find-send').addEventListener('click', async () => {
+  const f = finding;
+  const btn = $('find-send');
+  if (!f || btn.getAttribute('aria-disabled') === 'true') return;
+  btn.setAttribute('aria-disabled', 'true');
+  $('find-result').textContent = 'Searching shops…';
+  try {
+    const r = await searchShops(f.words, (n) => { sent.push({ what: `Your words, to search shops: “${f.words}”`, bytes: n }); persist(); });
+    $('find-result').textContent = `${plural(r.candidates.length, 'match', 'matches')} found in the cloud.`;
+    btn.hidden = true;
+    showShopCandidates(f, r);
+    render();
+  } catch (e) {
+    $('find-result').textContent = `Nothing found: ${cloudError(e)}`;
+  } finally {
+    btn.removeAttribute('aria-disabled');
+  }
 });
+
+function chooseShop(f: { words: string; targets: Item[] }, r: Identified, c: Candidate, match: 'exact' | 'close') {
+  const price = { make: c.make, model: c.model, usd: c.usd, sources: r.sources, source: r.source, bytesSent: r.bytesSent, match, url: c.url || undefined, why: c.why || undefined };
+  const target = findFor.value === 'new' ? null : f.targets[Number(findFor.value)];
+  let name: string;
+  if (target) {
+    eachCopy(target.key, (i) => { i.price = price; if (i.decision === 'pending') i.decision = 'keep'; });
+    name = target.label ?? target.kind;
+  } else {
+    const pq = parseQuery(f.words);
+    const kind = pq.kinds[0] ?? 'other';
+    const room = pq.room ?? 'other';
+    name = labelFrom(f.words);
+    const key = itemKey(room, kind, name);
+    items = mergeItems(photos, [...items.filter((i) => i.key !== key), { key, room, kind, label: name, count: 1, photoIds: [], devices: [DEVICE], confirmed: true, decision: 'keep', origin: 'spoken', price }], answers);
+  }
+  announce(`${name}: ${candidateName(c, name)} at ${usd(c.usd)}`);
+  findDlg.close();
+  render();
+}
+
+function showShopCandidates(f: { words: string; targets: Item[] }, r: Identified) {
+  const list = r.candidates.map((c) => {
+    const nm = candidateName(c, f.words);
+    const exact = button('This one', () => chooseShop(f, r, c, 'exact'), 'primary');
+    const close = button('Close enough', () => chooseShop(f, r, c, 'close'));
+    exact.setAttribute('aria-label', `This one: ${nm}, ${usd(c.usd)}`);
+    close.setAttribute('aria-label', `Close enough: ${nm}, ${usd(c.usd)}`);
+    return el('li', { className: 'candidate' },
+      el('div', { className: 'candidate-head' },
+        c.url ? el('a', { href: c.url, target: '_blank', rel: 'noopener noreferrer' }, nm) : el('strong', {}, nm),
+        el('span', { className: 'candidate-usd' }, usd(c.usd))),
+      el('div', { className: 'tags' }, tag(r.source)),
+      c.why ? el('p', { className: 'candidate-why' }, c.why) : null,
+      el('div', { className: 'candidate-actions' }, exact, close));
+  });
+  $('find-candidates').replaceChildren(...list, el('li', { className: 'candidate-none' }, button('None of these', () => findDlg.close(), 'quiet')));
+  if (r.searchHtml) {
+    // Google Search suggestions must be shown with grounded results; isolate their markup.
+    const host = el('div');
+    host.attachShadow({ mode: 'open' }).innerHTML = r.searchHtml;
+    $('find-search').replaceChildren(host);
+  }
+  $<HTMLElement>('find-candidates').querySelector('button')?.focus();
+}
 
 // ---------- pricing: one crop, owner approved, cloud with search ----------
 const dlg = $<HTMLDialogElement>('price');
@@ -307,42 +516,33 @@ $('crop-send').addEventListener('click', async () => {
   try {
     const b64 = await cropToJpeg(cropImg.src, crop);
     const it = pricing;
-    const r = await identifyItem(b64, it.kind, it.label, printed);
-    sent.push({ what: `Crop of ${it.label ?? it.kind}${printed ? ' + printed text' : ''}`, bytes: r.bytesSent });
+    const r = await identifyItem(b64, it.kind, it.label, printed, (n) => { sent.push({ what: `Crop of ${it.label ?? it.kind}${printed ? ' + printed text' : ''}`, bytes: n }); persist(); });
     $('price-result').textContent = '';
     showCandidates(it, r);
     render();
   } catch (e) {
-    $('price-result').textContent = `Nothing found: ${(e as Error).message}`;
+    $('price-result').textContent = `Nothing found: ${cloudError(e)}`;
   } finally {
     btn.removeAttribute('aria-disabled');
   }
 });
 
-// ---------- claim ----------
-const limitInput = $<HTMLInputElement>('limit');
-const caInput = $<HTMLInputElement>('ca');
-limitInput.addEventListener('input', () => render());
-caInput.addEventListener('change', () => render());
-$('export').addEventListener('click', () => {
-  const blob = new Blob([toCsv(view(), photos)], { type: 'text/csv' });
-  const a = el('a', { href: URL.createObjectURL(blob), download: 'contents-list.csv' });
+// ---------- export, share, delete ----------
+function download(name: string, type: string, text: string) {
+  const a = el('a', { href: URL.createObjectURL(new Blob([text], { type })), download: name });
   a.click();
   URL.revokeObjectURL(a.href);
-});
-
-$('wipe').addEventListener('click', async () => {
+}
+const exportList = () => download('contents-list.csv', 'text/csv', toCsv(view(), photos));
+const shareList = () => download('afterlist-items.json', 'application/json', JSON.stringify(toShared(items, DEVICE), null, 1));
+async function wipe() {
   if (!confirm('Delete every photo, item and price from this device?')) return;
+  restored = false; // stop a pending save from writing the old state back
   await save('v1', null);
+  location.hash = '#/';
   location.reload();
-});
+}
 
-$('share').addEventListener('click', () => {
-  const blob = new Blob([JSON.stringify(toShared(items, DEVICE), null, 1)], { type: 'application/json' });
-  const a = el('a', { href: URL.createObjectURL(blob), download: 'afterlist-items.json' });
-  a.click();
-  URL.revokeObjectURL(a.href);
-});
 const importInput = $<HTMLInputElement>('import');
 importInput.addEventListener('change', async () => {
   const f = importInput.files?.[0];
@@ -351,8 +551,6 @@ importInput.addEventListener('change', async () => {
   try {
     const list = parseShared(await f.text());
     shared = [...shared.filter((i) => !i.devices.includes(list.device)), ...list.items];
-    $('open').hidden = true;
-    $('work').hidden = false;
     announce(`Added ${list.items.length} items from ${list.device}.`);
     render();
   } catch (e) {
@@ -360,75 +558,258 @@ importInput.addEventListener('change', async () => {
   }
 });
 
-// ---------- render ----------
+// Same Wi-Fi link: photos and list straight to another device, set up by QR code, no server in between.
+async function openLinkDialog() {
+  const [{ openLink }, { incoming, outgoing }] = await Promise.all([import('./linkui'), import('./handoff')]);
+  openLink($<HTMLDialogElement>('link'), {
+    name: () => myName,
+    setName: (n) => { myName = n; persist(); },
+    bundle: () => outgoing(photos, base64ById, items, DEVICE, myName),
+    take: (b) => {
+      const got = incoming(b, photos, shared, DEVICE, myName);
+      photos = got.photos;
+      for (const [id, jpeg] of got.jpegs) base64ById.set(id, jpeg);
+      shared = got.shared;
+      remerge();
+      render();
+      pump(); // photos the other device hadn't read yet are read here, on this device
+      return got.added;
+    },
+    handed: (to, n) => { handed.push({ to, bytes: n }); render(); },
+    announce,
+  });
+}
+
+// ---------- small pieces ----------
 function tag(source?: string, ms?: number) {
   if (!source) return null;
   const onDevice = source === 'on_device';
   return el('span', { className: `tag ${onDevice ? 'device' : 'cloud'}` }, `${onDevice ? 'On this device' : 'Cloud'}${ms ? ` · ${(ms / 1000).toFixed(1)} s` : ''}`);
 }
-
-function photoCard(p: Photo) {
-  const sel = el('select');
-  sel.setAttribute('aria-label', `Room for ${p.name}`);
-  for (const r of ROOMS) sel.append(el('option', { value: r, selected: r === p.room }, r));
-  sel.addEventListener('change', () => { p.room = sel.value as Room; roomSetByUser.add(p.id); remerge(); render(); });
-  const status = p.status === 'done' ? tag(p.source, p.ms) : el('span', { className: `tag ${p.status === 'failed' ? 'failed' : ''}` }, p.status === 'failed' ? `Not read: ${p.error ?? ''}` : p.status === 'scanning' ? 'Reading…' : deviceReady ? 'Waiting' : 'Needs on-device model');
-  return el('figure', { className: `card ${p.status}` },
-    p.url ? el('img', { src: p.url, alt: '', loading: 'lazy' }) : el('div', { className: 'noimg' }),
-    el('figcaption', {},
-      el('div', { className: 'card-row' }, status, sel),
-      p.found.length ? el('ul', { className: 'chips' }, ...p.found.map((f) => el('li', {}, f.count > 1 ? `${f.kind} ×${f.count}` : f.kind))) : null,
-    ),
-  );
+const roomTag = (room: string) => el('span', { className: 'tag room' }, cap(room));
+function photoStatus(p: Photo) {
+  if (p.status === 'done') return tag(p.source, p.ms);
+  if (p.status === 'failed') return el('span', { className: 'tag failed' }, `Not read: ${p.error ?? ''}`);
+  return el('span', { className: 'muted' }, p.status === 'scanning' ? 'Reading…' : deviceReady || consent.has(p.id) ? 'Waiting' : cloudOffer() ? 'Not read: no on-device model' : 'Needs on-device model');
+}
+const photoTitle = (p: Photo) => cap(p.found.map((f) => f.kind).join(', ') || p.name);
+function button(label: Kid, onClick: () => void, className = '', key?: string) {
+  const b = el('button', { type: 'button', className }, label);
+  b.addEventListener('click', onClick);
+  if (key) b.dataset.k = key;
+  return b;
+}
+const withIcon = (name: IconName, text: string) => el('span', { className: 'with-icon' }, icon(name, 18), text);
+function round(name: IconName, label: string, onClick: () => void) {
+  const b = button(icon(name, 22), onClick, 'round', `round:${label}`);
+  b.setAttribute('aria-label', label);
+  return b;
+}
+function back(fallback: string) {
+  return round('back', 'Back', () => { if (navigated) history.back(); else location.hash = fallback; });
+}
+const h1 = (text: string) => el('h1', { tabIndex: -1 }, text);
+function sectionHead(title: string, link?: { text: string; href: string }) {
+  return el('div', { className: 'section-head' }, el('h2', {}, title), link ? el('a', { href: link.href, className: 'see-all' }, link.text) : null);
 }
 
-function itemRow(it: Item) {
-  const name = it.label ?? it.kind;
-  const evidence = it.origin === 'spoken' ? 'From memory' : it.origin === 'shared' ? `From ${it.devices.join(', ')}` : `${it.photoIds.length} photo${it.photoIds.length > 1 ? 's' : ''}${it.devices.length > 1 ? ` · ${it.devices.length} devices` : ''}`;
-  const objects = it.objects && (it.objects.length > 1 || it.unsure?.length)
-    ? el('ul', { className: 'objects' }, ...it.objects.map((o, n) => el('li', {}, thumb(o[0], `${name} ${n + 1}`), el('span', { className: 'muted' }, o.length > 1 ? `in ${o.length} photos` : '1 photo'))))
-    : null;
-  const ask = it.unsure?.[0];
-  const same = ask ? sameOne(name, ask.a, ask.b) : null;
-  const keep = el('button', { type: 'button', className: it.decision === 'keep' ? 'on' : '' }, 'Keep');
-  keep.setAttribute('aria-pressed', String(it.decision === 'keep'));
-  keep.addEventListener('click', () => { const d = it.decision === 'keep' ? 'pending' : 'keep'; eachCopy(it.key, (i) => (i.decision = d)); render(); });
-  const reject = el('button', { type: 'button', className: it.decision === 'reject' ? 'on' : '' }, 'Not ours');
-  reject.setAttribute('aria-pressed', String(it.decision === 'reject'));
-  reject.addEventListener('click', () => { const d = it.decision === 'reject' ? 'pending' : 'reject'; eachCopy(it.key, (i) => (i.decision = d)); render(); });
+// ---------- views ----------
+interface View { node: Node; update?: () => void }
 
-  const priceCell = el('div', { className: 'price-cell' });
+function homeView(): View {
+  const v = view();
+  const pr = policyNow();
+  const pending = v.filter((i) => i.decision === 'pending').length;
+  const kept = v.filter((i) => i.decision === 'keep').length;
+  const rooms = ROOMS.filter((r) => v.some((i) => i.room === r) || photos.some((p) => p.room === r));
+  const last = [...photos].reverse().find((p) => p.status === 'done');
+
+  const pill = el('a', { href: '#/settings', className: `model-pill ${model}` }, el('span', { className: 'dot' }), modelShort());
+  pill.setAttribute('aria-label', `${modelText()}. Settings`);
+  const banner = (badge: Kid, text: string, act: string | (() => void)) => {
+    const kids = [el('span', { className: 'badge' }, badge), el('span', { className: 'banner-text' }, text), icon('chevron')];
+    return typeof act === 'string' ? el('a', { href: act, className: 'banner' }, ...kids) : button(el('span', { className: 'banner-inner' }, ...kids), act, 'banner');
+  };
+  const hero = el('section', { className: 'hero' },
+    el('div', { className: 'hero-top' }, el('span', { className: 'brand' }, 'Afterlist'), pill),
+    h1('Your list unlocks'),
+    el('p', { className: 'hero-amount' }, usd(pr.unlocks)),
+    ca ? el('p', { className: 'hero-sub' }, `+ ${usd(pr.advance)} paid without a list`) : null,
+    pending ? banner(String(pending), `${plural(pending, 'item')} to review`, '#/items')
+      : !v.length && !photos.length ? banner(icon('camera'), 'Add photos of your home', pickPhotos)
+        : banner(icon('check'), 'Every item reviewed', '#/items'),
+    el('div', { className: 'card summary' },
+      el('div', { className: 'summary-main' },
+        el('h2', {}, `${plural(kept, 'item')} listed`),
+        el('p', { className: 'meta' }, icon('tag', 16), pr.unpriced ? `${pr.unpriced} without a price` : kept ? 'All priced' : 'Nothing kept yet')),
+      el('div', { className: 'summary-foot' },
+        el('div', {}, el('span', { className: 'muted' }, `Listed · limit ${usd(Number(limit) || 0)}`), el('strong', {}, usd(pr.listed))),
+        button(withIcon('export', 'Export list'), exportList, 'primary'))),
+  );
+
+  const left = photos.filter((p) => p.status === 'waiting' || p.status === 'scanning').length;
+  const add = el('section', { className: 'block' },
+    sectionHead('Add to your list'),
+    el('div', { className: 'chips-row' },
+      button(withIcon('camera', 'Photos & videos'), pickPhotos, 'chip'),
+      button(withIcon('pen', 'From memory'), openSay, 'chip'),
+      el('a', { href: '#/items', className: 'chip' }, withIcon('list', 'All items')),
+      button(withIcon('share', 'Share list'), shareList, 'chip')),
+    left && deviceReady ? el('p', { className: 'muted' }, `Reading ${plural(left, 'photo')} on this device…`) : null,
+    cloudScanButton(),
+  );
+
+  const roomsBlock = rooms.length ? el('section', { className: 'block' },
+    sectionHead('Rooms', { text: 'See all', href: '#/items' }),
+    attrs(el('div', { className: 'rooms-scroll' }, ...rooms.map((r) => {
+      const ps = photos.filter((p) => p.room === r);
+      const cover = (ps.find((p) => p.status === 'done' && p.url) ?? ps.find((p) => p.url))?.url;
+      const n = v.filter((i) => i.room === r && i.decision !== 'reject').length;
+      return el('a', { href: `#/items/${encodeURIComponent(r)}`, className: 'room-card' },
+        cover ? el('img', { src: cover, alt: '', loading: 'lazy' }) : el('span', { className: 'room-fill' }),
+        el('span', { className: 'room-count' }, plural(n, 'item')),
+        el('span', { className: 'room-name' }, el('strong', {}, cap(r)), el('span', {}, plural(ps.length, 'photo'))));
+    })), { 'data-keep-scroll': 'rooms' }),
+  ) : null;
+
+  const lastBlock = last ? el('section', { className: 'block' },
+    sectionHead('Last read'),
+    el('a', { href: `#/photo/${encodeURIComponent(last.id)}`, className: 'card row-card' },
+      last.url ? el('img', { src: last.url, alt: '', className: 'row-thumb small' }) : el('span', { className: 'row-thumb small' }),
+      el('span', { className: 'row-body' }, el('strong', { className: 'ellipsis' }, photoTitle(last)), el('span', { className: 'tags' }, roomTag(last.room), tag(last.source, last.ms))))) : null;
+
+  return { node: el('div', { className: 'home' }, hero, homeSearch(), add, roomsBlock, lastBlock) };
+}
+
+/** Home's search: up to five matches from the list, then See all, then search shops. */
+function homeSearch() {
+  const count = el('p', { id: 'home-search-count', className: 'muted search-count' });
+  const results = el('div', { className: 'search-results' });
+  const refresh = () => {
+    const hits = query.trim() ? searchItems(query, view()) : [];
+    count.textContent = matchText(hits.length);
+    results.replaceChildren(...[
+      hits.length ? el('ul', { className: 'card-grid hits' }, ...hits.slice(0, 5).map((h) => el('li', {}, hitRow(h.item)))) : null,
+      hits.length > 5 ? el('a', { href: '#/items', className: 'see-all' }, `See all ${hits.length} matches`) : null,
+      shopsButton()].filter((x): x is NonNullable<typeof x> => x !== null));
+    announceMatches(hits.length);
+  };
+  refresh();
+  return el('section', { className: 'block search-block' }, el('h2', { className: 'visually-hidden' }, 'Search'), searchBox(refresh, 'home-search'), count, results);
+}
+
+/** With no on-device model, unread photos can be offered to the cloud again; it asks first. */
+function cloudScanButton() {
+  const ids = cloudOffer() ? unasked().map((p) => p.id) : [];
+  return ids.length ? button(withIcon('cloud', `Scan ${plural(ids.length, 'unread photo')} in the cloud…`), () => void askCloud(ids), 'wide', 'cloud-scan') : null;
+}
+
+function photosView(): View {
+  const done = photos.filter((p) => p.status === 'done');
+  const inCloud = done.filter((p) => p.source === 'in_cloud').length;
+  const head = el('div', { className: 'page-head' },
+    el('div', {}, h1('Photos'), photos.length ? el('p', { className: 'muted' }, `${done.length - inCloud} of ${photos.length} read on this device${inCloud ? ` · ${inCloud} in the cloud` : ''}`) : null),
+    round('plus', 'Add photos and videos', pickPhotos));
+  if (!photos.length) {
+    return { node: el('div', { className: 'page' }, head,
+      button(el('span', { className: 'drop-inner' }, icon('photos', 40), el('strong', {}, 'Add photos and videos of your home'), el('span', { className: 'muted' }, 'or drop them here')), pickPhotos, 'drop')) };
+  }
+  const groups = ROOMS.map((r) => [r, photos.filter((p) => p.room === r)] as const).filter(([, ps]) => ps.length);
+  return { node: el('div', { className: 'page' }, head, cloudScanButton(), ...groups.map(([r, ps]) => el('section', { className: 'group' },
+    el('h2', { className: 'group-title' }, cap(r)),
+    el('ul', { className: 'card-grid' }, ...ps.map((p) => el('li', {},
+      el('a', { href: `#/photo/${encodeURIComponent(p.id)}`, className: `card row-card ${p.status}` },
+        p.url ? el('img', { src: p.url, alt: '', loading: 'lazy', className: 'row-thumb' }) : el('span', { className: 'row-thumb' }),
+        el('span', { className: 'row-body' }, roomTag(p.room), el('strong', { className: 'ellipsis' }, photoTitle(p)), photoStatus(p)),
+        icon('chevron')))))))) };
+}
+
+function photoView(id: string): View {
+  const p = photos.find((x) => x.id === id);
+  if (!p) return { node: el('div', { className: 'page' }, el('div', { className: 'page-head' }, back('#/photos'), h1('Photo not found'))) };
+  const sel = el('select', { className: 'pill-select' });
+  sel.setAttribute('aria-label', 'Room');
+  sel.dataset.k = `room:${p.id}`;
+  for (const r of ROOMS) sel.append(el('option', { value: r, selected: r === p.room }, `Room: ${cap(r)}`));
+  sel.addEventListener('change', () => { p.room = sel.value as Room; roomSetByUser.add(p.id); remerge(); render(); });
+  const toRoom = el('a', { href: `#/items/${encodeURIComponent(p.room)}`, className: 'round' }, icon('list', 22));
+  toRoom.setAttribute('aria-label', 'Items in this room');
+  return { node: el('div', { className: 'page narrow' },
+    el('div', { className: 'page-head' }, back('#/photos'), h1('Photo')),
+    el('article', { className: 'card photo-detail' },
+      p.url ? el('img', { src: p.url, alt: '' }) : el('div', { className: 'noimg' }),
+      el('div', { className: 'photo-body' },
+        el('div', { className: 'tags' }, roomTag(p.room), photoStatus(p)),
+        el('h2', { className: 'ellipsis' }, p.name),
+        p.found.length ? el('ul', { className: 'chips' }, ...p.found.map((f) => el('li', {}, f.count > 1 ? `${f.kind} ×${f.count}` : f.kind))) : null,
+        el('div', { className: 'photo-actions' }, sel, toRoom)))) };
+}
+
+function itemsView(room?: Room): View {
+  const all = view();
+  const inRoom = room ? all.filter((i) => i.room === room) : all;
+  const head = el('div', { className: 'page-head' }, back('#/'), h1(room ? cap(room) : 'All items'), round('pen', 'Add from memory', openSay));
+  const meta = el('div', { className: 'items-meta' });
+  const count = el('p', { id: 'items-search-count', className: 'muted search-count' });
+  const body = el('div', {});
+  // Typing redraws only the list below the field, so the field keeps focus and caret.
+  const refresh = () => {
+    const its = query.trim() ? searchItems(query, inRoom).map((h) => h.item) : inRoom;
+    const pending = its.filter((i) => i.decision === 'pending');
+    const keepAll = pending.length ? button('Keep all', () => { for (const it of pending) eachCopy(it.key, (i) => (i.decision = 'keep')); render(); }, 'toggle', 'keep-all') : null;
+    meta.replaceChildren(el('span', { className: 'muted' }, `${plural(its.length, 'item')} · ${its.filter((i) => i.decision === 'keep').length} kept`), keepAll ?? '');
+    count.textContent = matchText(its.length);
+    announceMatches(its.length);
+    if (!inRoom.length) return body.replaceChildren(el('div', { className: 'card empty' }, el('strong', {}, 'Nothing listed yet'), button(withIcon('pen', 'Add from memory'), openSay, 'primary')), ...(query.trim() ? [shopsButton() ?? ''] : []));
+    // Search results keep their best-first order; otherwise rooms in order.
+    const groups = query.trim() ? [[null, its] as const] : (room ? [room] : ROOMS).map((r) => [r, its.filter((i) => i.room === r)] as const).filter(([, g]) => g.length);
+    body.replaceChildren(...groups.map(([r, g]) => el('section', { className: 'group' },
+      room || !r ? null : el('h2', { className: 'group-title' }, cap(r)),
+      el('ul', { className: 'card-grid items' }, ...g.map(itemCard)))), shopsButton() ?? '');
+  };
+  refresh();
+  return { node: el('div', { className: 'page' }, head, searchBox(refresh, 'items-search'), count, meta, body) };
+}
+
+function itemCard(it: Item) {
+  const name = it.label ?? it.kind;
+  const evidence = it.origin === 'spoken' ? 'From memory' : it.origin === 'shared' ? `From ${it.devices.join(', ')}` : `${plural(it.photoIds.length, 'photo')}${it.devices.length > 1 ? ` · ${it.devices.length} devices` : ''}`;
+  const toggle = (label: string, d: 'keep' | 'reject') => {
+    const on = it.decision === d;
+    const b = button(on && d === 'keep' ? withIcon('check', label) : label, () => { const next = it.decision === d ? 'pending' : d; eachCopy(it.key, (i) => (i.decision = next)); render(); }, `toggle${on ? ' on' : ''}`, `${d}:${it.key}`);
+    b.setAttribute('aria-pressed', String(on));
+    return b;
+  };
+  let priceRow: HTMLElement | null = null;
+  if (it.decision === 'keep') {
+    const manual = el('input', { inputMode: 'numeric', value: it.manualUsd?.toString() ?? '', placeholder: '0' });
+    manual.setAttribute('aria-label', `Your price for ${name}`);
+    manual.dataset.k = `price:${it.key}`;
+    manual.addEventListener('change', () => { const n = Number(manual.value.replace(/[^0-9.]/g, '')); eachCopy(it.key, (i) => (i.manualUsd = manual.value && n > 0 ? n : undefined)); render(); });
+    priceRow = el('div', { className: 'price-row' },
+      el('label', { className: 'money' }, el('span', { className: 'prefix' }, '$'), manual),
+      it.photoIds.some((id) => base64ById.has(id)) && cloudConfigured ? button(it.price ? 'Change' : 'Find model', () => openPrice(it), 'quiet', `find:${it.key}`) : null);
+  }
+  let source: HTMLElement | null = null;
   if (it.price) {
     const p = it.price;
     const label = [p.make, p.model].filter(Boolean).join(' ') || name;
     const href = p.url || p.sources[0]?.uri;
-    priceCell.append(tag(p.source)!);
-    if (p.match) priceCell.append(el('span', { className: `match ${p.match}` }, p.match === 'exact' ? 'Exact' : 'Comparable'));
-    priceCell.append(
+    source = el('div', { className: 'price-source' }, tag(p.source),
+      p.match ? el('span', { className: `match ${p.match}` }, p.match === 'exact' ? 'Exact' : 'Comparable') : null,
       href ? el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label) : el('span', {}, label),
-      el('span', { className: 'muted' }, usd(p.usd)),
-    );
+      el('span', { className: 'muted' }, usd(p.usd)));
   }
-  const manual = el('input', { inputMode: 'numeric', value: it.manualUsd?.toString() ?? '', placeholder: '$' });
-  manual.setAttribute('aria-label', `Your price for ${name}`);
-  manual.addEventListener('change', () => { const v = Number(manual.value.replace(/[^0-9.]/g, '')); eachCopy(it.key, (i) => (i.manualUsd = manual.value && v > 0 ? v : undefined)); render(); });
-  priceCell.append(manual);
-  if (it.photoIds.some((id) => base64ById.has(id)) && cloudConfigured) {
-    const b = el('button', { type: 'button' }, it.price ? 'Change' : 'Find model');
-    b.addEventListener('click', () => openPrice(it));
-    priceCell.append(b);
-  }
-  return el('li', { className: `item ${it.decision}` },
-    el('div', { className: 'item-main' },
-      el('span', { className: 'item-name' }, it.count > 1 ? `${name} ×${it.count}` : name),
-      el('span', { className: 'muted' }, evidence),
-      unitPrice(it) !== undefined ? el('span', { className: 'line-total' }, usd(lineTotal(it))) : null,
-    ),
-    el('div', { className: 'item-actions' }, keep, reject),
-    objects,
-    same,
-    priceCell,
-  );
+  const objects = it.objects && (it.objects.length > 1 || it.unsure?.length)
+    ? el('ul', { className: 'objects' }, ...it.objects.map((o, n) => el('li', {}, thumb(o[0], `${name} ${n + 1}`), el('span', { className: 'muted' }, o.length > 1 ? `in ${o.length} photos` : '1 photo'))))
+    : null;
+  const ask = it.unsure?.[0];
+  return el('li', { className: `card item ${it.decision}` },
+    el('div', { className: 'item-head' },
+      el('div', {}, el('strong', { className: 'item-name' }, it.count > 1 ? `${name} ×${it.count}` : name), el('span', { className: 'muted' }, query.trim() ? `${cap(it.room)} · ${evidence}` : evidence)),
+      unitPrice(it) !== undefined ? el('strong', { className: 'line-total' }, usd(lineTotal(it))) : null),
+    el('div', { className: 'item-actions' }, toggle('Keep', 'keep'), toggle('Not ours', 'reject')),
+    priceRow, source, objects, ask ? sameOne(name, ask.a, ask.b) : null);
 }
 
 /** A crop of where something was seen, drawn on this device. */
@@ -449,22 +830,174 @@ function thumb(s: Seen, alt: string) {
 
 function sameOne(name: string, a: Seen, b: Seen) {
   const answer = (v: boolean) => { answers[pairKey(a.id, b.id)] = v; remerge(); render(); };
-  const yes = el('button', { type: 'button' }, 'Same');
-  yes.addEventListener('click', () => answer(true));
-  const no = el('button', { type: 'button' }, 'Different');
-  no.addEventListener('click', () => answer(false));
   return el('div', { className: 'same-one' },
-    el('span', {}, `Same ${name}?`),
-    thumb(a, `${name}, ${photos.find((p) => p.id === a.photoId)?.name ?? ''}`),
-    thumb(b, `${name}, ${photos.find((p) => p.id === b.photoId)?.name ?? ''}`),
-    yes, no,
-  );
+    el('strong', {}, `Same ${name}?`),
+    el('div', { className: 'same-row' },
+      thumb(a, `${name}, ${photos.find((p) => p.id === a.photoId)?.name ?? ''}`),
+      thumb(b, `${name}, ${photos.find((p) => p.id === b.photoId)?.name ?? ''}`),
+      button('Same', () => answer(true), 'toggle', `same:${a.id}`),
+      button('Different', () => answer(false), 'toggle', `diff:${a.id}`)));
 }
 
+/** A labelled text field; [onInput] runs on every keystroke without rebuilding the view, so focus stays. */
+function field(label: string, value: string, onInput: (v: string) => void, numeric = false) {
+  const input = el('input', { value, inputMode: numeric ? 'numeric' : 'text', autocomplete: 'off' });
+  input.addEventListener('input', () => onInput(input.value));
+  return el('label', { className: 'field' }, el('span', {}, label), input);
+}
+
+function profileView(): View {
+  const num = el('strong', { className: 'pc-number' });
+  const lim = el('strong', {});
+  const who = el('strong', { className: 'ellipsis' });
+  const ins = el('span', { className: 'ellipsis' });
+  const initials = el('span', { className: 'avatar' });
+  const advance = el('div', { className: 'kv' }, el('span', { className: 'muted' }, 'Paid without a list'), el('strong', {}));
+  const sw = el('input', { type: 'checkbox', checked: ca, id: 'ca' });
+  sw.setAttribute('role', 'switch');
+  sw.addEventListener('change', () => { ca = sw.checked; render(); });
+  const update = () => {
+    num.textContent = policyNumber || '—';
+    lim.textContent = usd(Number(limit) || 0);
+    who.textContent = household || 'Your household';
+    ins.textContent = insurer;
+    const ini = household.split(/\s+/).filter((w) => /^\p{L}/u.test(w)).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
+    initials.replaceChildren(ini || icon('person', 24));
+    advance.hidden = !ca;
+    advance.lastElementChild!.textContent = usd(policyNow().advance);
+    persist();
+  };
+  const card = el('div', { className: 'policy-card' },
+    el('div', { className: 'pc-top' }, el('div', {}, el('span', {}, 'Policy'), num), el('div', { className: 'pc-limit' }, el('span', {}, 'Limit'), lim)),
+    el('div', { className: 'pc-who' }, initials, el('div', {}, who, ins)));
+  return {
+    update,
+    node: el('div', { className: 'page narrow' },
+      el('div', { className: 'page-head' }, h1('Profile')),
+      card,
+      el('h2', { className: 'block-title' }, 'Household'),
+      el('div', { className: 'card form' },
+        field('Household name', household, (v) => { household = v; update(); }),
+        field('Insurer', insurer, (v) => { insurer = v; update(); }),
+        field('Policy number', policyNumber, (v) => { policyNumber = v; update(); })),
+      el('h2', { className: 'block-title' }, 'Policy'),
+      el('div', { className: 'card form' },
+        field('Contents limit (USD)', limit, (v) => { limit = v.replace(/[^0-9]/g, ''); update(); }, true),
+        el('label', { className: 'switch-row', htmlFor: 'ca' }, el('span', {}, 'California total loss'), sw),
+        advance),
+      el('p', { className: 'muted with-icon' }, icon('phone', 16), 'Kept on this device only')),
+  };
+}
+
+function settingsView(): View {
+  const state = el('span', { id: 'model-state' });
+  const dl = button(withIcon('export', 'Download on-device model'), () => void downloadModel(), 'primary wide');
+  const bar = el('progress', { id: 'model-progress', max: 1, value: modelProgress });
+  bar.setAttribute('aria-label', 'On-device model download');
+  const dot = el('span', { className: 'badge-icon' }, icon('phone'));
+  const ledgerDevice = el('strong', {});
+  const ledgerCloud = el('strong', {});
+  const ledgerLocal = el('strong', {});
+  const localRow = el('div', { className: 'kv' }, el('span', { className: 'badge-icon' }, icon('wifi')), el('span', {}, 'Sent to your devices on this Wi-Fi'), ledgerLocal);
+  const lines = el('ul', { className: 'ledger-lines' });
+  const notice = el('p', { className: 'notice' }, 'Cloud not configured: pricing is off, everything else runs on this device.');
+  const navRow = (name: IconName, text: string, act: () => void, cls = '') => button(el('span', { className: 'nav-row-inner' }, icon(name, 22), el('span', {}, text), icon('chevron', 18)), act, `nav-row ${cls}`, `nav:${text}`);
+  const update = () => {
+    state.textContent = modelText();
+    dot.className = `badge-icon ${deviceReady ? 'device' : ''}`;
+    dl.hidden = model !== 'downloadable';
+    bar.hidden = model !== 'downloading';
+    bar.value = modelProgress;
+    notice.hidden = cloudConfigured;
+    const done = photos.filter((p) => p.status === 'done' && p.source !== 'in_cloud').length;
+    ledgerDevice.textContent = plural(done, 'photo');
+    ledgerCloud.textContent = bytes(sent.reduce((s, x) => s + x.bytes, 0));
+    localRow.hidden = !handed.length;
+    ledgerLocal.textContent = bytes(handed.reduce((s, x) => s + x.bytes, 0));
+    const ls = [...sent.map((s) => `${s.what} · ${bytes(s.bytes)}`), ...handed.map((h) => `Photos and list to ${h.to}, on this Wi-Fi · ${bytes(h.bytes)}`)];
+    lines.replaceChildren(...(ls.length ? ls.map((l) => el('li', {}, l)) : [el('li', {}, 'No photo has left this device')]));
+  };
+  return {
+    update,
+    node: el('div', { className: 'page narrow' },
+      el('div', { className: 'page-head' }, h1('Settings')),
+      el('h2', { className: 'block-title' }, 'On-device model'),
+      el('div', { className: 'card pad stack' }, el('div', { className: 'kv' }, dot, state), dl, bar, notice),
+      el('h2', { className: 'block-title' }, 'Where your data went'),
+      el('div', { className: 'card pad stack' },
+        el('div', { className: 'kv' }, el('span', { className: 'badge-icon device' }, icon('phone')), el('span', {}, 'Read on this device'), ledgerDevice),
+        el('div', { className: 'kv' }, el('span', { className: 'badge-icon cloud' }, icon('cloud')), el('span', {}, 'Sent to cloud'), ledgerCloud),
+        localRow, lines),
+      el('h2', { className: 'block-title' }, 'Your list'),
+      el('div', { className: 'card list-card' },
+        navRow('export', 'Export list', exportList),
+        navRow('wifi', 'Connect a device on this Wi-Fi', () => void openLinkDialog()),
+        navRow('share', 'Share list to another device', shareList),
+        navRow('import', 'Add a list from another device', () => importInput.click())),
+      el('div', { className: 'card list-card' }, navRow('trash', 'Delete everything from this device', () => void wipe(), 'danger'))),
+  };
+}
+
+// ---------- routing and render ----------
+type Route = { tab: 'home' | 'photos' | 'profile' | 'settings' } | { page: 'items'; room?: Room } | { page: 'photo'; id: string };
+function route(): Route {
+  const [a, b] = location.hash.replace(/^#\/?/, '').split('/');
+  if (a === 'photos' || a === 'profile' || a === 'settings') return { tab: a };
+  if (a === 'items') return { page: 'items', room: b && (ROOMS as readonly string[]).includes(decodeURIComponent(b)) ? (decodeURIComponent(b) as Room) : undefined };
+  if (a === 'photo' && b) return { page: 'photo', id: decodeURIComponent(b) };
+  return { tab: 'home' };
+}
+/** True once the owner has moved within the app, so Back can use the browser's history. */
+let navigated = false;
+window.addEventListener('hashchange', () => { navigated = true; render(); });
+
+for (const a of document.querySelectorAll<HTMLAnchorElement>('.tabs a')) {
+  const name = ({ home: 'home', photos: 'photos', profile: 'person', settings: 'settings' } as const)[a.dataset.tab as 'home'];
+  a.prepend(icon(name, 24));
+}
+
+let mounted = '';
+let mountedUpdate: (() => void) | null = null;
+function render() {
+  persist();
+  const r = route();
+  const key = location.hash || '#/';
+  document.body.dataset.page = 'tab' in r ? 'tab' : 'page';
+  for (const a of document.querySelectorAll<HTMLAnchorElement>('.tabs a')) {
+    if ('tab' in r && a.dataset.tab === r.tab) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  }
+  // Form views (Profile, Settings) are built once and then only updated, so typing never loses focus.
+  if (key === mounted && mountedUpdate) return mountedUpdate();
+  const routeChanged = key !== mounted;
+  // Rebuilding the other views keeps focus on the same control and the rooms strip where it was.
+  const focusKey = (document.activeElement as HTMLElement | null)?.dataset?.k;
+  const scrolls = [...document.querySelectorAll<HTMLElement>('[data-keep-scroll]')].map((e) => [e.dataset.keepScroll, e.scrollLeft] as const);
+  const v = 'tab' in r ? { home: homeView, photos: photosView, profile: profileView, settings: settingsView }[r.tab]() : r.page === 'items' ? itemsView(r.room) : photoView(r.id);
+  mounted = key;
+  mountedUpdate = v.update ?? null;
+  $('view').replaceChildren(v.node);
+  v.update?.();
+  if (routeChanged) {
+    window.scrollTo(0, 0);
+    if (navigated) $('view').querySelector<HTMLElement>('h1')?.focus({ preventScroll: true });
+  } else {
+    for (const [k, x] of scrolls) { const e = document.querySelector<HTMLElement>(`[data-keep-scroll="${k}"]`); if (e) e.scrollLeft = x; }
+    const f = focusKey ? [...document.querySelectorAll<HTMLElement>('[data-k]')].find((e) => e.dataset.k === focusKey) : undefined;
+    f?.focus({ preventScroll: true });
+    if (f instanceof HTMLInputElement && f.type === 'search') f.setSelectionRange(f.value.length, f.value.length);
+  }
+}
+
+// ---------- persistence ----------
+/** Nothing is saved until the stored state has been read, so an early render can't overwrite it. */
+let restored = false;
 let saveTimer = 0;
 function persist() {
+  if (!restored) return;
   clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
+    if (!restored) return;
     // Photos are stored as the small JPEGs read on this device; object URLs are rebuilt on load.
     void save('v1', {
       seq,
@@ -473,70 +1006,43 @@ function persist() {
       items,
       shared,
       sent,
+      handed,
+      name: myName,
       roomSetByUser: [...roomSetByUser],
       answers,
-      limit: limitInput.value,
-      ca: caInput.checked,
+      limit,
+      ca,
+      household,
+      insurer,
+      policyNumber,
     });
   }, 400);
 }
 
-function render() {
-  persist();
-  $('cloud-notice').hidden = cloudConfigured;
-
-  // Photos by room.
-  const done = photos.filter((p) => p.status === 'done').length;
-  const left = photos.filter((p) => p.status === 'waiting' || p.status === 'scanning').length;
-  $('scan-progress').textContent = photos.length ? (left ? `${done} of ${photos.length} read on this device` : `${done} of ${photos.length} read on this device`) : '';
-  const byRoom = new Map<string, Photo[]>();
-  for (const p of photos) byRoom.set(p.room, [...(byRoom.get(p.room) ?? []), p]);
-  $('rooms').replaceChildren(...[...byRoom].map(([room, ps]) => el('section', { className: 'room' }, el('h3', {}, `${room} · ${ps.length}`), el('div', { className: 'grid' }, ...ps.map(photoCard)))));
-
-  // Items by room.
-  const visible = view();
-  $('list-count').textContent = visible.length ? `${visible.filter((i) => i.decision === 'keep').length} kept of ${visible.length}` : '';
-  const itemsByRoom = new Map<string, Item[]>();
-  for (const it of visible) itemsByRoom.set(it.room, [...(itemsByRoom.get(it.room) ?? []), it]);
-  $('items').replaceChildren(...[...itemsByRoom].map(([room, its]) => {
-    const all = el('button', { type: 'button', className: 'keep-all' }, 'Keep all');
-    all.setAttribute('aria-label', `Keep everything in ${room}`);
-    all.addEventListener('click', () => { for (const it of its) if (it.decision === 'pending') eachCopy(it.key, (i) => (i.decision = 'keep')); render(); });
-    return el('section', { className: 'item-room' }, el('div', { className: 'room-bar' }, el('h3', {}, room), its.some((i) => i.decision === 'pending') ? all : null), el('ul', {}, ...its.map(itemRow)));
-  }));
-
-  // Claim maths.
-  const limit = Number(limitInput.value.replace(/[^0-9.]/g, '')) || 0;
-  const pr = policy(visible, limit, caInput.checked);
-  $('t-listed').textContent = usd(pr.listed);
-  $('t-advance-row').hidden = !caInput.checked;
-  $('t-advance').textContent = usd(pr.advance);
-  $('t-unlocks').textContent = usd(pr.unlocks);
-  $('t-unpriced').textContent = pr.unpriced ? `${pr.unpriced} kept item${pr.unpriced > 1 ? 's' : ''} without a price` : '';
-
-  // Ledger.
-  $('l-device').textContent = `${done} photo${done === 1 ? '' : 's'}`;
-  $('l-cloud').textContent = bytes(sent.reduce((s, x) => s + x.bytes, 0));
-  $('l-sent').replaceChildren(...(sent.length ? sent.map((s) => el('li', {}, `${s.what} · ${bytes(s.bytes)}`)) : [el('li', {}, 'No photo has left this device')]));
-}
-
-interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; shared?: Item[]; sent: typeof sent; roomSetByUser: string[]; answers?: Record<string, boolean>; limit: string; ca: boolean }
+interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; shared?: Item[]; sent: typeof sent; handed?: typeof handed; name?: string; roomSetByUser: string[]; answers?: Record<string, boolean>; limit: string; ca: boolean; household?: string; insurer?: string; policyNumber?: string }
 async function restore() {
   const st = await load<Saved>('v1');
-  if (!st?.photos?.length && !st?.items?.length && !st?.shared?.length) return;
-  seq = st.seq;
-  for (const [id, b64] of st.jpegs) base64ById.set(id, b64);
-  photos = st.photos.map((p) => ({ ...p, url: base64ById.has(p.id) ? `data:image/jpeg;base64,${base64ById.get(p.id)}` : '' }));
-  items = st.items;
-  shared = st.shared ?? [];
-  sent.push(...st.sent);
-  st.roomSetByUser.forEach((id) => roomSetByUser.add(id));
-  answers = st.answers ?? {};
-  remerge();
-  limitInput.value = st.limit;
-  caInput.checked = st.ca;
-  $('open').hidden = true;
-  $('work').hidden = false;
+  if (st) {
+    seq = st.seq ?? 0;
+    for (const [id, b64] of st.jpegs ?? []) base64ById.set(id, b64);
+    photos = (st.photos ?? []).map((p) => ({ ...p, url: base64ById.has(p.id) ? `data:image/jpeg;base64,${base64ById.get(p.id)}` : '' }));
+    items = st.items ?? [];
+    shared = st.shared ?? [];
+    sent.push(...(st.sent ?? []));
+    handed.push(...(st.handed ?? []));
+    if (st.name) myName = st.name;
+    (st.roomSetByUser ?? []).forEach((id) => roomSetByUser.add(id));
+    answers = st.answers ?? {};
+    remerge();
+    limit = st.limit ?? limit;
+    ca = Boolean(st.ca);
+    household = st.household ?? '';
+    insurer = st.insurer ?? '';
+    policyNumber = st.policyNumber ?? '';
+  }
+  restored = true;
 }
 
-void Promise.all([restore(), checkModel()]).then(() => { render(); pump(); });
+render();
+// Rebuild once the saved state is in, so form views show it.
+void Promise.all([restore(), checkModel()]).then(() => { mounted = ''; render(); pump(); });

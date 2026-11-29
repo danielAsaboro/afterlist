@@ -1,12 +1,23 @@
 name: Afterlist
 options:
   bundleIdPrefix: app.afterlist
+  xcodeVersion: "27.2"
   deploymentTarget:
     iOS: "27.0"
+settings:
+  base:
+    # Carried over from the signing set up in Xcode, so `xcodegen generate` keeps it.
+    DEVELOPMENT_TEAM: 9RG7D96X65
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    STRING_CATALOG_GENERATE_SYMBOLS: YES
 packages:
   Firebase:
     url: https://github.com/firebase/firebase-ios-sdk
     from: 12.13.0
+  # libwebrtc for the same Wi-Fi link (data channel only, no ICE servers). BSD-3-Clause.
+  WebRTC:
+    url: https://github.com/stasel/WebRTC
+    from: 158.0.0
 targets:
   Afterlist:
     type: application
@@ -17,15 +28,39 @@ targets:
         product: FirebaseAILogic
       - package: Firebase
         product: FirebaseAppCheck
+      - package: WebRTC
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.afterlist.ios
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_CFBundleDisplayName: Afterlist
-        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: Afterlist reads your photos on this iPhone to list what you owned. Photos never leave the device.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: Afterlist reads your photos on this iPhone to list what you owned. Photos leave it only if you say yes.
+        INFOPLIST_KEY_NSCameraUsageDescription: Afterlist uses the camera only to read the pairing code on another of your devices.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Afterlist sends photos and your list straight to your other device on this Wi-Fi. Nothing goes through the internet.
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Afterlist turns what you say into search words on this iPhone. Your voice never leaves it.
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Afterlist listens only after you tap the mic, to search your list by voice on this iPhone.
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "6.0"
         CODE_SIGN_STYLE: Automatic
+  # Pure logic only (search, vocab, inventory, grouping), compiled straight in: no app host, no Firebase.
+  AfterlistTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - AfterlistTests
+      - path: Afterlist/Search.swift
+      - path: Afterlist/Vocab.swift
+      - path: Afterlist/Inventory.swift
+      - path: Afterlist/Group.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.afterlist.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_STYLE: Automatic
+    scheme:
+      testTargets: [AfterlistTests]

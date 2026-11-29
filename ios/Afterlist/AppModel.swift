@@ -18,22 +18,45 @@ struct Movie: Transferable {
 }
 
 struct SentEntry: Codable, Identifiable, Sendable { var id = UUID(); var what: String; var bytes: Int }
+/// Bytes handed to one of the household's own devices over the same Wi-Fi link: never through a server.
+struct HandedEntry: Codable, Identifiable, Sendable { var id = UUID(); var to: String; var bytes: Int }
 
 @MainActor @Observable
 final class AppModel {
     var photos: [Photo] = []
     var items: [Item] = []
     var sent: [SentEntry] = []
+    /// Lists from other devices: item fields only. Their photos join `photos`, with ids like "Laptop:p3".
+    var shared: [Item] = []
+    var handed: [HandedEntry] = []
+    /// What other devices call this one; the owner can change it when connecting.
+    var myName = "iPhone"
     var limit: Double = 150_000
     var californiaTotalLoss = false
+    /// The household and policy the list is for. Kept on this iPhone only; never exported or sent.
+    var household = ""
+    var insurer = ""
+    var policyNumber = ""
     var modelState = ""
     var deviceReady = false
+    /// True only when this iPhone can't run the on-device model at all (not merely switched off or downloading).
+    var noDeviceModel = false
+    /// The owner's yes to the cloud scan, per batch. In memory only: never saved, never assumed for the next batch.
+    private let consent = CloudConsent()
+    /// Photos the consent question is open for; empty when it isn't showing.
+    var askingCloud: [String] = []
+    var cloudOffer: Bool { noDeviceModel && Cloud.configured }
+    /// Photos still waiting that the owner hasn't said yes to; with no model they wait until asked again.
+    var unasked: [String] { photos.filter { $0.status == .waiting && !consent.has($0.id) }.map(\.id) }
+    func hasCloudYes(_ id: String) -> Bool { consent.has(id) }
     var busy = false
     let device = "This iPhone"
     private var seq = 0
     /// The owner's answers to "Same one?", by pair of sightings.
     private var answers: [String: Bool] = [:]
     private func remerge(_ base: [Item]? = nil) { items = mergeItems(photos, base ?? items, answers: answers) }
+    /// This iPhone's items with lists from other devices folded in. What every screen, total and export shows.
+    var view: [Item] { combine(items, shared) }
     func answer(_ a: String, _ b: String, same: Bool) { answers[Grouping.pairKey(a, b)] = same; remerge(); save() }
     private var scanning = false
 
@@ -54,16 +77,25 @@ final class AppModel {
         case .unavailable(.deviceNotEligible): modelState = "This iPhone can’t run the on-device model"; deviceReady = false
         default: modelState = "On-device model unavailable"; deviceReady = false
         }
-        if deviceReady { pump() }
+        if case .unavailable(.deviceNotEligible) = Scanner.availability { noDeviceModel = true } else { noDeviceModel = false }
+        #if DEBUG
+        // Debug builds only: `-forceNoDeviceModel` makes the simulator act like an iPhone that can't run Apple's model,
+        // so the cloud consent flow can be tried. Release builds always use the real availability.
+        if ProcessInfo.processInfo.arguments.contains("-forceNoDeviceModel") { noDeviceModel = true; deviceReady = false; modelState = "This iPhone can’t run the on-device model" }
+        #endif
+        if noDeviceModel && Cloud.configured { modelState = "This iPhone can’t run the on-device model: photos are read in the cloud only if you say yes" }
+        pump()
     }
 
     // MARK: photos
-    func imageURL(_ id: String) -> URL { dir.appendingPathComponent("photos/\(id).jpg") }
+    /// Ids from other devices ("Mum's phone:p3") are percent-encoded into a safe file name; "p3" stays "p3".
+    func imageURL(_ id: String) -> URL { dir.appendingPathComponent("photos/\(id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id).jpg") }
     func image(_ id: String) -> UIImage? { UIImage(contentsOfFile: imageURL(id).path) }
 
     func add(_ picks: [PhotosPickerItem]) async {
         busy = true
         defer { busy = false }
+        let before = Set(photos.map(\.id))
         for pick in picks {
             if pick.supportedContentTypes.contains(where: { $0.conforms(to: .movie) }), let movie = try? await pick.loadTransferable(type: Movie.self) {
                 for (i, frame) in await frames(movie.url).enumerated() { store(frame, name: "Video frame \(i + 1)") }
@@ -73,6 +105,18 @@ final class AppModel {
             }
         }
         save()
+        pump()
+        // This batch only. Earlier photos the owner said Not now to stay unread until asked from Photos.
+        if cloudOffer { askCloud(photos.filter { !before.contains($0.id) && $0.status == .waiting }.map(\.id)) }
+    }
+
+    /// Asks before anything leaves; the answer comes back through `answerCloud`.
+    func askCloud(_ ids: [String]) { if !ids.isEmpty && cloudOffer && askingCloud.isEmpty { askingCloud = ids } }
+
+    /// Not now (or dismissing) sends nothing.
+    func answerCloud(_ yes: Bool) {
+        if yes { consent.grant(askingCloud) }
+        askingCloud = []
         pump()
     }
 
@@ -99,20 +143,28 @@ final class AppModel {
         return out
     }
 
-    /// One photo at a time, on this iPhone only. A failure is shown, never retried in the cloud.
+    /// One photo at a time, on this iPhone; in the cloud only on the owner's yes. A failure is shown, never retried elsewhere.
     func pump() {
-        guard !scanning, deviceReady else { return }
+        guard !scanning else { return }
         scanning = true
         Task {
             defer { scanning = false }
-            while let i = photos.firstIndex(where: { $0.status == .waiting }) {
+            while let i = photos.firstIndex(where: { $0.status == .waiting && (deviceReady || consent.has($0.id)) }) {
                 photos[i].status = .scanning
                 let id = photos[i].id
-                guard let cg = image(id)?.cgImage else { photos[i].status = .failed; photos[i].error = "Can’t read image"; continue }
+                guard let cg = image(id)?.cgImage, let jpeg = try? Data(contentsOf: imageURL(id)) else { photos[i].status = .failed; photos[i].error = "Can’t read image"; continue }
+                let name = photos[i].name
                 do {
-                    let r = try await Scanner.scan(cg)
+                    // Every cloud byte is counted as it is sent, on one ledger line per photo.
+                    var line: UUID?
+                    let onSend: @MainActor (Int) -> Void = { [weak self] n in
+                        guard let self else { return }
+                        if line == nil { let e = SentEntry(what: "Photo “\(name)”, smaller copy, to scan", bytes: 0); line = e.id; self.sent.append(e) }
+                        if let k = self.sent.firstIndex(where: { $0.id == line }) { self.sent[k].bytes += n }
+                    }
+                    let r = try await scanGated(id, ScanImage(cg: cg, jpeg: jpeg), deviceReady: deviceReady, noDeviceModel: noDeviceModel, consent: consent, device: Scanner.device, cloud: Cloud.scanner(onSend: onSend))
                     guard let j = photos.firstIndex(where: { $0.id == id }) else { continue }
-                    photos[j].status = .done; photos[j].ms = r.ms; photos[j].source = .onDevice; photos[j].found = r.found
+                    photos[j].status = .done; photos[j].ms = r.ms; photos[j].source = r.source; photos[j].found = r.found
                     if !photos[j].roomSetByUser { photos[j].room = r.room }
                     // Boxes and embeddings to tell objects apart across photos; a failure only loses the grouping.
                     let seen = await Objects.find(id, cg)
@@ -142,16 +194,19 @@ final class AppModel {
         save()
     }
 
+    /// Decisions and prices apply to every copy of an item, here and from other devices.
     func update(_ key: String, _ change: (inout Item) -> Void) {
-        guard let i = items.firstIndex(where: { $0.key == key }) else { return }
-        change(&items[i]); save()
+        for i in items.indices where items[i].key == key { change(&items[i]) }
+        for i in shared.indices where shared[i].key == key { change(&shared[i]) }
+        save()
     }
 
     func identify(_ key: String, crop: UIImage, printed: String) async throws -> Cloud.Identified {
-        guard let it = items.first(where: { $0.key == key }) else { throw Cloud.CloudError.noMatch }
-        let r = try await Cloud.identify(crop: crop, kind: it.kind, label: it.label, printed: printed)
-        sent.append(SentEntry(what: "Crop of \(it.name)\(printed.isEmpty ? "" : " + printed text")", bytes: r.bytesSent))
-        return r
+        guard let it = view.first(where: { $0.key == key }) else { throw Cloud.CloudError.noMatch }
+        return try await Cloud.identify(crop: crop, kind: it.kind, label: it.label, printed: printed) { [weak self] n in
+            self?.sent.append(SentEntry(what: "Crop of \(it.name)\(printed.isEmpty ? "" : " + printed text")", bytes: n))
+            self?.save()
+        }
     }
 
     /// The owner picked a candidate: this exact product, or a comparable one.
@@ -160,7 +215,38 @@ final class AppModel {
         update(key) { $0.price = p; if $0.decision == .pending { $0.decision = .keep } }
     }
 
-    var policyResult: Policy { policy(items, limit: limit, californiaTotalLoss: californiaTotalLoss) }
+    // MARK: search (the list on this iPhone; shops in the cloud only when the owner taps Search shops)
+    /// What the owner typed or said into a search field. Shared by Home and Items, in memory only.
+    var query = ""
+
+    /// Only the words shown in the sheet are sent; they are counted on the ledger once the reply comes back.
+    func searchShops(_ words: String) async throws -> Cloud.Identified {
+        try await Cloud.searchShops(words: words) { [weak self] n in
+            self?.sent.append(SentEntry(what: "Your words, to search shops: “\(words)”", bytes: n))
+            self?.save()
+        }
+    }
+
+    /// The owner picked a shop's product for an item on the list (`key`), or for a new item from their words (`key` nil).
+    /// Returns the name of the item that got the price.
+    @discardableResult
+    func chooseShop(_ key: String?, words: String, _ c: Candidate, _ match: Price.Match, from r: Cloud.Identified) -> String {
+        let p = Price(make: c.make, model: c.model, usd: c.usd, sources: r.sources, source: r.source, bytesSent: r.bytesSent, match: match, url: c.url.isEmpty ? nil : c.url, why: c.why.isEmpty ? nil : c.why)
+        if let key, let it = view.first(where: { $0.key == key }) {
+            update(key) { $0.price = p; if $0.decision == .pending { $0.decision = .keep } }
+            return it.name
+        }
+        let pq = Search.parseQuery(words)
+        let kind = pq.kinds.first ?? "other"
+        let room = pq.room ?? .other
+        let name = Search.labelFrom(words)
+        let key = itemKey(room, kind, name)
+        remerge(items.filter { $0.key != key } + [Item(key: key, room: room, kind: kind, label: name, count: 1, devices: [device], decision: .keep, price: p, origin: .spoken)])
+        save()
+        return name
+    }
+
+    var policyResult: Policy { policy(view, limit: limit, californiaTotalLoss: californiaTotalLoss) }
 
     func sharedURL() -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("afterlist-items.json")
@@ -170,26 +256,52 @@ final class AppModel {
 
     func exportURL() -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("contents-list.csv")
-        try? csv(items, photos: photos).write(to: url, atomically: true, encoding: .utf8)
+        try? csv(view, photos: photos).write(to: url, atomically: true, encoding: .utf8)
         return url
     }
 
     func wipe() {
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("photos"), withIntermediateDirectories: true)
-        photos = []; items = []; sent = []; seq = 0; answers = [:]
+        photos = []; items = []; sent = []; seq = 0; answers = [:]; consent.clear()
+        shared = []; handed = []; household = ""; insurer = ""; policyNumber = ""
     }
 
+    // MARK: same Wi-Fi link
+
+    /// Photos and list to send, leaving out photos that came from the device we're sending to.
+    func outgoing(to other: String?) -> Handoff.Outgoing {
+        let ps = photos.filter { p in other.map { !p.id.hasPrefix("\($0):") } ?? true }
+        return Handoff.outgoing(photos: ps, jpeg: { try? Data(contentsOf: self.imageURL($0)) }, items: items, here: device, me: myName)
+    }
+
+    /// Takes in another device's photos and list; returns how many photos were new. Photos it hadn't read are read here.
+    func take(_ b: Handoff.Bundle) -> Int {
+        let got = Handoff.incoming(b, photos: photos, shared: shared, here: device, me: myName)
+        for (id, jpeg) in got.jpegs { try? jpeg.write(to: imageURL(id)) }
+        photos = got.photos; shared = got.shared
+        remerge(); save(); pump()
+        return got.added
+    }
+
+    func recordHanded(to: String, bytes: Int) { handed.append(HandedEntry(to: to, bytes: bytes)); save() }
+
     // MARK: persistence (this iPhone only)
-    private struct Saved: Codable { var seq: Int; var photos: [Photo]; var items: [Item]; var sent: [SentEntry]; var limit: Double; var ca: Bool; var answers: [String: Bool]? }
+    private struct Saved: Codable {
+        var seq: Int; var photos: [Photo]; var items: [Item]; var sent: [SentEntry]; var limit: Double; var ca: Bool; var answers: [String: Bool]?
+        var shared: [Item]?; var handed: [HandedEntry]?; var name: String?; var household: String?; var insurer: String?; var policyNumber: String?
+    }
     func save() {
-        let s = Saved(seq: seq, photos: photos.map { var p = $0; if p.status == .scanning { p.status = .waiting }; return p }, items: items, sent: sent, limit: limit, ca: californiaTotalLoss, answers: answers)
+        let s = Saved(seq: seq, photos: photos.map { var p = $0; if p.status == .scanning { p.status = .waiting }; return p }, items: items, sent: sent, limit: limit, ca: californiaTotalLoss, answers: answers,
+                      shared: shared, handed: handed, name: myName, household: household, insurer: insurer, policyNumber: policyNumber)
         try? JSONEncoder().encode(s).write(to: dir.appendingPathComponent("state.json"))
     }
     private func restore() {
         guard let d = try? Data(contentsOf: dir.appendingPathComponent("state.json")), let s = try? JSONDecoder().decode(Saved.self, from: d) else { return }
         seq = s.seq; photos = s.photos; sent = s.sent; limit = s.limit; californiaTotalLoss = s.ca
         answers = s.answers ?? [:]
+        shared = s.shared ?? []; handed = s.handed ?? []; myName = s.name ?? myName
+        household = s.household ?? ""; insurer = s.insurer ?? ""; policyNumber = s.policyNumber ?? ""
         remerge(s.items)
     }
 }

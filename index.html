@@ -2,83 +2,46 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <title>Afterlist</title>
   </head>
-  <body>
-    <header class="bar">
-      <span class="brand">Afterlist</span>
-      <div class="model" id="model" role="group" aria-label="On-device model">
-        <span id="model-state">Checking on-device model…</span>
-        <button type="button" id="model-download" hidden>Download on-device model</button>
-        <progress id="model-progress" max="1" value="0" hidden aria-label="On-device model download"></progress>
-      </div>
-    </header>
+  <body data-page="tab">
+    <!-- Views (Home, Photos, Profile, Settings, a room's items, one photo) are built by src/main.ts from the URL hash. -->
+    <main id="view" tabindex="-1"></main>
 
-    <main id="main">
-      <p class="notice" id="cloud-notice" hidden>Cloud not configured: pricing is off, everything else runs on this device.</p>
+    <nav class="tabs" aria-label="Sections">
+      <a href="#/" data-tab="home">Home</a>
+      <a href="#/photos" data-tab="photos">Photos</a>
+      <a href="#/profile" data-tab="profile">Profile</a>
+      <a href="#/settings" data-tab="settings">Settings</a>
+    </nav>
 
-      <section id="open" class="open" aria-label="Add photos">
-        <label class="drop" id="drop" for="file">
-          <span class="drop-title">Add photos and videos of your home</span>
-        </label>
-        <input type="file" id="file" multiple accept="image/jpeg,image/png,image/webp,video/*" />
-      </section>
+    <input type="file" id="file" multiple accept="image/jpeg,image/png,image/webp,video/*" tabindex="-1" aria-hidden="true" />
+    <input type="file" id="import" accept="application/json,.json" class="visually-hidden" tabindex="-1" aria-hidden="true" />
 
-      <div id="work" class="work" hidden>
-        <section class="photos" aria-labelledby="photos-title">
-          <div class="section-bar">
-            <h2 id="photos-title">Photos</h2>
-            <p id="scan-progress" class="muted" role="status"></p>
-            <label class="button" for="file">Add more</label>
-          </div>
-          <div id="rooms"></div>
-        </section>
+    <dialog id="say-dlg" class="sheet" aria-labelledby="say-title">
+      <form id="say" class="say">
+        <h2 id="say-title">What you owned</h2>
+        <div class="say-row">
+          <label for="say-input" class="visually-hidden">Describe something from memory</label>
+          <input id="say-input" autocomplete="off" placeholder="Mum's Yamaha upright piano, living room" />
+          <button type="button" id="mic" hidden aria-label="Speak" aria-pressed="false">Speak</button>
+        </div>
+        <p id="say-error" class="error" role="alert"></p>
+        <button type="submit" class="primary">Add to list</button>
+        <button type="button" id="say-close" class="quiet">Close</button>
+      </form>
+    </dialog>
 
-        <aside class="list" aria-labelledby="list-title">
-          <div class="section-bar">
-            <h2 id="list-title">What you owned</h2>
-            <span id="list-count" class="muted"></span>
-          </div>
-          <form id="say" class="say">
-            <label for="say-input" class="visually-hidden">Describe something from memory</label>
-            <input id="say-input" autocomplete="off" placeholder="Mum's Yamaha upright piano, living room" />
-            <button type="button" id="mic" hidden aria-label="Speak" aria-pressed="false">Speak</button>
-            <button type="submit">Add</button>
-          </form>
-          <div class="devices">
-            <button type="button" id="share">Share list to another device</button>
-            <label class="button" for="import">Add a list from another device</label>
-            <input type="file" id="import" accept="application/json,.json" class="visually-hidden" />
-          </div>
-          <div id="items"></div>
-
-          <section class="claim" aria-labelledby="claim-title">
-            <h3 id="claim-title">Claim</h3>
-            <label class="field">Contents limit (USD) <input id="limit" inputmode="numeric" value="150000" /></label>
-            <label class="check"><input type="checkbox" id="ca" /> California total loss</label>
-            <dl class="totals">
-              <div><dt>Listed</dt><dd id="t-listed">$0</dd></div>
-              <div id="t-advance-row" hidden><dt>Paid without a list</dt><dd id="t-advance">$0</dd></div>
-              <div class="big"><dt>Your list unlocks</dt><dd id="t-unlocks">$0</dd></div>
-            </dl>
-            <p id="t-unpriced" class="muted"></p>
-            <button type="button" id="export" class="primary">Export list</button>
-          </section>
-
-          <section class="ledger" aria-labelledby="ledger-title">
-            <h3 id="ledger-title">Where your data went</h3>
-            <dl>
-              <div><dt>Read on this device</dt><dd id="l-device">0 photos</dd></div>
-              <div><dt>Sent to cloud</dt><dd id="l-cloud">0 bytes</dd></div>
-            </dl>
-            <ul id="l-sent"><li>No photo has left this device</li></ul>
-            <button type="button" id="wipe">Delete everything from this device</button>
-          </section>
-        </aside>
-      </div>
-    </main>
+    <dialog id="cloud-dlg" class="sheet" aria-labelledby="cloud-title" aria-describedby="cloud-body">
+      <form method="dialog" class="say cloud-ask">
+        <h2 id="cloud-title">Scan these photos in the cloud?</h2>
+        <p id="cloud-body"></p>
+        <button value="yes" id="cloud-yes" class="primary">Scan in the cloud</button>
+        <button value="no" id="cloud-no" class="quiet">Not now</button>
+      </form>
+    </dialog>
 
     <dialog id="price" aria-labelledby="price-title">
       <form method="dialog" class="price">
@@ -104,6 +67,34 @@
         <ol id="candidates" class="candidates" aria-label="Possible matches"></ol>
         <div id="price-search"></div>
       </form>
+    </dialog>
+
+    <dialog id="find-dlg" class="sheet" aria-labelledby="find-title" aria-describedby="find-what">
+      <form method="dialog" class="say find">
+        <div class="section-bar">
+          <h2 id="find-title">Search shops</h2>
+          <button value="cancel">Close</button>
+        </div>
+        <div id="find-what" class="find-what">
+          <p>Only these words leave your device, to Google Search (Firebase AI Logic, Gemini):</p>
+          <p id="find-words" class="find-words"></p>
+        </div>
+        <label class="field" for="find-for"><span>Price for</span><select id="find-for" class="pill-select"></select></label>
+        <button type="button" id="find-send" class="primary">Search shops</button>
+        <p id="find-result" role="status"></p>
+        <ol id="find-candidates" class="candidates" aria-label="Products found"></ol>
+        <div id="find-search"></div>
+      </form>
+    </dialog>
+
+    <dialog id="link" aria-labelledby="link-title">
+      <div class="link">
+        <div class="section-bar">
+          <h2 id="link-title">Connect a device on this Wi-Fi</h2>
+          <button type="button" class="link-close">Close</button>
+        </div>
+        <div class="link-body"></div>
+      </div>
     </dialog>
 
     <div id="announcer" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>

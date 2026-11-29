@@ -1,0 +1,6 @@
+- Include loading state for the app
+- the UI and user flow should progressive
+  - Build a progressive flow for the app from homepage to lists etc
+- Clicking on Keep should fetch a price and a link to the item and only fall back to a blank price is that is not possible
+- Be Big on Accessible and inclusion in the app user flow
+- Best way to sync data communication between a phone and a desktop without passing through the internet
