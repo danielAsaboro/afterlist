@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Afterlist</title>
+  </head>
+  <body data-page="tab">
+    <!-- Views (Home, Photos, Profile, Settings, a room's items, one photo) are built by src/main.ts from the URL hash. -->
+    <main id="view" tabindex="-1"></main>
+
+    <nav class="tabs" aria-label="Sections">
+      <a href="#/" data-tab="home">Home</a>
+      <a href="#/photos" data-tab="photos">Photos</a>
+      <a href="#/profile" data-tab="profile">Profile</a>
+      <a href="#/settings" data-tab="settings">Settings</a>
+    </nav>
+
+    <input type="file" id="file" multiple accept="image/jpeg,image/png,image/webp,video/*" tabindex="-1" aria-hidden="true" />
+    <input type="file" id="import" accept="application/json,.json" class="visually-hidden" tabindex="-1" aria-hidden="true" />
+
+    <dialog id="say-dlg" class="sheet" aria-labelledby="say-title">
+      <form id="say" class="say">
+        <h2 id="say-title">What you owned</h2>
+        <div class="say-row">
+          <label for="say-input" class="visually-hidden">Describe something from memory</label>
+          <input id="say-input" autocomplete="off" placeholder="Mum's Yamaha upright piano, living room" />
+          <button type="button" id="mic" hidden aria-label="Speak" aria-pressed="false">Speak</button>
+        </div>
+        <p id="say-error" class="error" role="alert"></p>
+        <button type="submit" class="primary">Add to list</button>
+        <button type="button" id="say-close" class="quiet">Close</button>
+      </form>
+    </dialog>
+
+    <dialog id="cloud-dlg" class="sheet" aria-labelledby="cloud-title" aria-describedby="cloud-body">
+      <form method="dialog" class="say cloud-ask">
+        <h2 id="cloud-title">Scan these photos in the cloud?</h2>
+        <p id="cloud-body"></p>
+        <button value="yes" id="cloud-yes" class="primary">Scan in the cloud</button>
+        <button value="no" id="cloud-no" class="quiet">Not now</button>
+      </form>
+    </dialog>
+
+    <dialog id="price" aria-labelledby="price-title">
+      <form method="dialog" class="price">
+        <div class="section-bar">
+          <h2 id="price-title">Find the model</h2>
+          <button value="cancel" aria-label="Close">Close</button>
+        </div>
+        <div class="crop-stage" id="crop-stage">
+          <img id="crop-img" alt="" />
+          <div id="crop-box" class="crop-box" hidden></div>
+        </div>
+        <div class="crop-out">
+          <figure>
+            <canvas id="crop-preview" width="160" height="160" aria-label="What will be sent"></canvas>
+            <figcaption>Only this leaves your device</figcaption>
+          </figure>
+          <div class="crop-actions">
+            <p id="printed" class="printed" hidden></p>
+            <button type="button" id="crop-send" class="primary">Find it</button>
+            <p id="price-result" role="status"></p>
+          </div>
+        </div>
+        <ol id="candidates" class="candidates" aria-label="Possible matches"></ol>
+        <div id="price-search"></div>
+      </form>
+    </dialog>
+
+    <dialog id="find-dlg" class="sheet" aria-labelledby="find-title" aria-describedby="find-what">
+      <form method="dialog" class="say find">
+        <div class="section-bar">
+          <h2 id="find-title">Search shops</h2>
+          <button value="cancel">Close</button>
+        </div>
+        <div id="find-what" class="find-what">
+          <p>Only these words leave your device, to Google Search (Firebase AI Logic, Gemini):</p>
+          <p id="find-words" class="find-words"></p>
+        </div>
+        <label class="field" for="find-for"><span>Price for</span><select id="find-for" class="pill-select"></select></label>
+        <button type="button" id="find-send" class="primary">Search shops</button>
+        <p id="find-result" role="status"></p>
+        <ol id="find-candidates" class="candidates" aria-label="Products found"></ol>
+        <div id="find-search"></div>
+      </form>
+    </dialog>
+
+    <dialog id="prices-dlg" class="sheet" aria-labelledby="prices-title" aria-describedby="prices-what">
+      <form method="dialog" class="say find">
+        <div class="section-bar">
+          <h2 id="prices-title">Suggest prices from the web</h2>
+          <button value="cancel">Close</button>
+        </div>
+        <div id="prices-what" class="find-what">
+          <p>Only these words leave your device, to Google Search (Firebase AI Logic, Gemini). No photos.</p>
+          <ul id="prices-words" class="prices-words"></ul>
+          <p id="prices-calls" class="muted"></p>
+        </div>
+        <button type="button" id="prices-send" class="primary">Suggest prices</button>
+        <p id="prices-result" role="status"></p>
+        <div id="prices-search"></div>
+      </form>
+    </dialog>
+
+    <dialog id="letter-dlg" class="sheet" aria-labelledby="letter-title" aria-describedby="letter-what">
+      <form method="dialog" class="say letter">
+        <div class="section-bar">
+          <h2 id="letter-title">Cover letter</h2>
+          <button value="cancel">Close</button>
+        </div>
+        <p id="letter-what"></p>
+        <button type="button" id="letter-send" class="primary">Write letter</button>
+        <div id="letter-tags" class="tags" role="status"></div>
+        <pre id="letter-text" class="letter-text"></pre>
+        <div id="letter-done" class="candidate-actions" hidden>
+          <button type="button" id="letter-copy">Copy</button>
+          <button type="button" id="letter-save">Download</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="link" aria-labelledby="link-title">
+      <div class="link">
+        <div class="section-bar">
+          <h2 id="link-title">Connect a device on this Wi-Fi</h2>
+          <button type="button" class="link-close">Close</button>
+        </div>
+        <div class="link-body"></div>
+      </div>
+    </dialog>
+
+    <div id="announcer" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

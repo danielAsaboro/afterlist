@@ -1,0 +1,31 @@
+node_modules
+dist
+*.log
+.env
+.env.*
+!.env.example
+*.local
+.firebase/
+.DS_Store
+.idea
+.vscode/*
+# private notes live in the parent folder, never here
+hackathon/
+evidence/
+experiments/*
+!experiments/eval/
+
+# iOS build output
+ios/build/
+ios/*.xcodeproj/xcuserdata/
+ios/*.xcodeproj/project.xcworkspace/xcuserdata/
+ios/Afterlist/GoogleService-Info.plist
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/google-services.json
+
+# MediaPipe runtime, copied from node_modules by `npm run mediapipe`
+public/mediapipe/vision_wasm_*

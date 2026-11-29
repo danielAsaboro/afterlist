@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Afterlist launcher background: the warm gradient from design.md with the orange glow top right (same as ios/AppIcon.svg). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear"
+                android:startX="0" android:startY="108" android:endX="108" android:endY="0">
+                <item android:offset="0" android:color="#FF7A6E7A" />
+                <item android:offset="0.55" android:color="#FFC0553A" />
+                <item android:offset="1" android:color="#FFE8501A" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="radial"
+                android:centerX="91.8" android:centerY="12.96" android:gradientRadius="64.8">
+                <item android:offset="0" android:color="#BFFF8A4C" />
+                <item android:offset="1" android:color="#00FF8A4C" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>
