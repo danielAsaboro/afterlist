@@ -10,6 +10,8 @@ Sponsor mechanism (critical path): Firebase AI Logic hybrid inference (Web first
 - Spoken/typed line → fields: `PREFER_ON_DEVICE` (only the owner's own words can fall back).
 - Identify one item: printed text read `ONLY_ON_DEVICE` from the owner-drawn crop, then `ONLY_IN_CLOUD` + Google Search + URL context on that crop and text only (both shown before sending) → up to 3 candidates; the owner marks one Exact or Comparable. Same prompt and JSON on web, iOS and Android.
 - Search (Home and All items, typed or spoken with the platform's on-device speech): the household's own list is matched on device with no model (`src/search.ts`, tested in `search.test.ts`; `Search.kt`, `Search.swift`); "Search shops" sends only the owner's words, shown first, through `ONLY_IN_CLOUD` + Google Search + URL context → up to 3 candidates that price a matched item or add a new one.
+- Cover letter for the claim: `PREFER_IN_CLOUD`, streamed; offline the SDK falls back to the device. Only the kept list (rooms, names, counts, prices) is sent, after the owner taps Write letter; name, insurer and policy number replace placeholders on the device (`src/letter.ts`, tested in `letter.test.ts`). Exact counts are stated in the prompt so a small model never adds.
+- Every cloud ledger line carries the reply's `usageMetadata` tokens next to its bytes; candidates whose shop page URL context actually fetched (`urlContextMetadata`) are tagged "Shop page read". All three platforms use limited-use App Check tokens. `countTokens` is not used: it would send the photo before the yes.
 - Same object across photos (on device, no model call): detector boxes + an embedding per box (MediaPipe EfficientDet-Lite0 + MobileNet-V3 on web and Android, Vision saliency + feature prints on iOS), grouped per room and kind, never two boxes from one photo; close calls become a "Same one?" question.
 - `response.inferenceSource` shown on every result; the ledger counts bytes that left the device.
 In scope (v1): add photos/videos → on-device scan → review/merge → speak or type items → price → claim maths → CSV export; IndexedDB persistence.
@@ -24,6 +26,7 @@ Repo map:
 - `src/inventory.ts`: merge, policy maths, CSV, candidate parsing (pure, unit-tested in `inventory.test.ts`).
 - `src/cloudscan.ts`: the two-pass scan over a runner (device or cloud) and the per-batch cloud consent gate (pure, tested in `cloudscan.test.ts`).
 - `src/vocab.ts`: closed room and item vocabularies, plus everyday words for them (search).
+- `src/letter.ts`: the cover letter's prompt and the on-device fill of the owner's details (pure, tested in `letter.test.ts`).
 - `src/search.ts`: on-device list search and the words sent to search shops (pure, tested in `search.test.ts`).
 - `src/media.ts`: photos/video frames/crops → small JPEGs in memory.
 - `src/store.ts`: IndexedDB persistence.

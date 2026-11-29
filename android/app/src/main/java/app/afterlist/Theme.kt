@@ -189,6 +189,10 @@ fun Field(value: String, onChange: (String) -> Unit, label: String? = null, modi
     )
 }
 
+/** Shown on a candidate whose shop page URL context actually read. */
+@Composable
+fun PageReadTag(r: Ai.Identified, c: Candidate) { if (pageRead(r.read, c.url)) Tag("Shop page read") }
+
 @Composable
 fun SourceTag(source: Source, ms: Long? = null) {
     val c = if (source == Source.ON_DEVICE) DeviceGreen else CloudBlue

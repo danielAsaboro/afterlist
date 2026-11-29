@@ -142,3 +142,9 @@ fun toShared(items: List<Item>, device: String) = SharedList(
     device = device,
     items = items.filter { it.decision != "reject" }.map { it.copy(photoIds = it.photoIds.map { id -> "$device:$id" }, devices = it.devices.ifEmpty { listOf(device) }) },
 )
+
+/** A shop page's identity: host without www and path without a trailing slash. */
+fun urlKey(u: String): String = runCatching { java.net.URI(u).let { (it.host ?: return u).removePrefix("www.") + (it.path ?: "").removeSuffix("/") } }.getOrDefault(u)
+
+/** True when URL context actually read this candidate's page. */
+fun pageRead(read: List<String>, url: String) = url.isNotEmpty() && read.any { urlKey(it) == urlKey(url) }

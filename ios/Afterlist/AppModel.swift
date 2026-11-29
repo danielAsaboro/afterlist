@@ -17,7 +17,8 @@ struct Movie: Transferable {
     }
 }
 
-struct SentEntry: Codable, Identifiable, Sendable { var id = UUID(); var what: String; var bytes: Int }
+/// One cloud call: what went, its bytes, and the tokens the cloud reported for it.
+struct SentEntry: Codable, Identifiable, Sendable { var id = UUID(); var what: String; var bytes: Int; var tokens: Int? = nil }
 /// Bytes handed to one of the household's own devices over the same Wi-Fi link: never through a server.
 struct HandedEntry: Codable, Identifiable, Sendable { var id = UUID(); var to: String; var bytes: Int }
 
@@ -157,10 +158,10 @@ final class AppModel {
                 do {
                     // Every cloud byte is counted as it is sent, on one ledger line per photo.
                     var line: UUID?
-                    let onSend: @MainActor (Int) -> Void = { [weak self] n in
+                    let onSend: @MainActor (Int, Int) -> Void = { [weak self] n, t in
                         guard let self else { return }
-                        if line == nil { let e = SentEntry(what: "Photo “\(name)”, smaller copy, to scan", bytes: 0); line = e.id; self.sent.append(e) }
-                        if let k = self.sent.firstIndex(where: { $0.id == line }) { self.sent[k].bytes += n }
+                        if line == nil { let e = SentEntry(what: "Photo “\(name)”, smaller copy, to scan", bytes: 0, tokens: 0); line = e.id; self.sent.append(e) }
+                        if let k = self.sent.firstIndex(where: { $0.id == line }) { self.sent[k].bytes += n; self.sent[k].tokens = (self.sent[k].tokens ?? 0) + t }
                     }
                     let r = try await scanGated(id, ScanImage(cg: cg, jpeg: jpeg), deviceReady: deviceReady, noDeviceModel: noDeviceModel, consent: consent, device: Scanner.device, cloud: Cloud.scanner(onSend: onSend))
                     guard let j = photos.firstIndex(where: { $0.id == id }) else { continue }
@@ -203,8 +204,8 @@ final class AppModel {
 
     func identify(_ key: String, crop: UIImage, printed: String) async throws -> Cloud.Identified {
         guard let it = view.first(where: { $0.key == key }) else { throw Cloud.CloudError.noMatch }
-        return try await Cloud.identify(crop: crop, kind: it.kind, label: it.label, printed: printed) { [weak self] n in
-            self?.sent.append(SentEntry(what: "Crop of \(it.name)\(printed.isEmpty ? "" : " + printed text")", bytes: n))
+        return try await Cloud.identify(crop: crop, kind: it.kind, label: it.label, printed: printed) { [weak self] n, t in
+            self?.sent.append(SentEntry(what: "Crop of \(it.name)\(printed.isEmpty ? "" : " + printed text")", bytes: n, tokens: t))
             self?.save()
         }
     }
@@ -221,8 +222,8 @@ final class AppModel {
 
     /// Only the words shown in the sheet are sent; they are counted on the ledger once the reply comes back.
     func searchShops(_ words: String) async throws -> Cloud.Identified {
-        try await Cloud.searchShops(words: words) { [weak self] n in
-            self?.sent.append(SentEntry(what: "Your words, to search shops: “\(words)”", bytes: n))
+        try await Cloud.searchShops(words: words) { [weak self] n, t in
+            self?.sent.append(SentEntry(what: "Your words, to search shops: “\(words)”", bytes: n, tokens: t))
             self?.save()
         }
     }
@@ -246,6 +247,21 @@ final class AppModel {
         return name
     }
 
+    // MARK: cover letter (only the kept list is sent; the owner's details are filled in here)
+    /// The last letter as it came back, placeholders kept. In memory only.
+    var letterText = ""
+    var letterPrompt: String { Letter.prompt(view, listed: policyResult.listed) }
+    func filled(_ text: String) -> String { Letter.fill(text, name: household, insurer: insurer, policy: policyNumber) }
+
+    func writeLetter(_ onText: @escaping @MainActor (String) -> Void) async throws -> Cloud.Written {
+        let r = try await Cloud.writeLetter(letterPrompt, onText: { [weak self] t in onText(self?.filled(t) ?? t) }) { [weak self] n, t in
+            self?.sent.append(SentEntry(what: "Kept list, to write the cover letter", bytes: n, tokens: t))
+            self?.save()
+        }
+        letterText = r.text
+        return r
+    }
+
     var policyResult: Policy { policy(view, limit: limit, californiaTotalLoss: californiaTotalLoss) }
 
     func sharedURL() -> URL {
@@ -264,7 +280,7 @@ final class AppModel {
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("photos"), withIntermediateDirectories: true)
         photos = []; items = []; sent = []; seq = 0; answers = [:]; consent.clear()
-        shared = []; handed = []; household = ""; insurer = ""; policyNumber = ""
+        shared = []; handed = []; letterText = ""; household = ""; insurer = ""; policyNumber = ""
     }
 
     // MARK: same Wi-Fi link

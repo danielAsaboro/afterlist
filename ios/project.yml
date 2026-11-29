@@ -46,7 +46,7 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "6.0"
         CODE_SIGN_STYLE: Automatic
-  # Pure logic only (search, vocab, inventory, grouping), compiled straight in: no app host, no Firebase.
+  # Pure logic only (search, vocab, inventory, grouping, cover letter), compiled straight in: no app host, no Firebase.
   AfterlistTests:
     type: bundle.unit-test
     platform: iOS
@@ -56,6 +56,7 @@ targets:
       - path: Afterlist/Vocab.swift
       - path: Afterlist/Inventory.swift
       - path: Afterlist/Group.swift
+      - path: Afterlist/Letter.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.afterlist.tests

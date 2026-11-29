@@ -10,10 +10,12 @@ import com.google.firebase.ai.InferenceSource
 import com.google.firebase.ai.OnDeviceConfig
 import com.google.firebase.ai.OnDeviceModelStatus
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.GenerateContentResponse
 import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.Tool
+import com.google.firebase.ai.type.UrlRetrievalStatus
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.appcheck.FirebaseAppCheck
@@ -30,6 +32,8 @@ import java.io.ByteArrayOutputStream
  * - Spoken/typed line: PREFER_ON_DEVICE. Only the owner's own words can fall back.
  * - Identify one item: printed text read on-device (ML Kit), then ONLY_IN_CLOUD with Google Search and URL context
  *   on an owner-drawn crop. The cloud returns up to three products; the owner says which one it is.
+ * - Cover letter: PREFER_IN_CLOUD, streamed, on the kept list only (see Letter.kt).
+ * Every cloud call reports its bytes and the tokens the cloud billed through `onSend(bytes, tokens)`.
  */
 @OptIn(PublicPreviewAPI::class)
 object Ai {
@@ -81,6 +85,12 @@ object Ai {
 
     suspend fun status(): OnDeviceModelStatus? = scanModel.onDeviceExtension?.checkStatus()
     fun download(): Flow<com.google.firebase.ai.DownloadStatus>? = scanModel.onDeviceExtension?.download()
+    /** Loads the on-device model into memory so the first scan starts sooner. */
+    suspend fun warmUp() { scanModel.onDeviceExtension?.warmUp() }
+
+    /** Tokens the cloud billed for a reply, from its own usage metadata. */
+    private fun tokensOf(r: GenerateContentResponse) = r.usageMetadata?.totalTokenCount ?: 0
+    private fun appCheck(e: Exception) = Regex("app ?check", RegexOption.IGNORE_CASE).containsMatchIn(e.toString())
 
     const val SCAN_PROMPT = "This is a photo of a room in someone's home. List each kind of belonging you can clearly see, from the list. Only things a home insurance contents claim would include; not walls, windows, floors or built-in fixtures such as sinks, toilets, bathtubs or fitted cabinets. Do not guess at things you cannot see. Also say which room it is."
     const val COUNT_PROMPT = "For each kind of thing, how many can you clearly see in this photo? Use 0 if it is not clearly visible."
@@ -120,18 +130,18 @@ object Ai {
      * Sends the downscaled photo (the stored JPEG the scan reads) twice: list, then count. [onSend] hears each request
      * that went out, on a reply or on a failure after sending; an App Check refusal comes before the request and counts nothing.
      */
-    fun cloudScan(onSend: (Int) -> Unit) = object : ScanRunner<ScanImage> {
+    fun cloudScan(onSend: (Int, Int) -> Unit) = object : ScanRunner<ScanImage> {
         override val where = Source.IN_CLOUD
-        private suspend fun send(schema: Schema, prompt: String, image: ScanImage): Pair<com.google.firebase.ai.type.GenerateContentResponse, Int> {
+        private suspend fun send(schema: Schema, prompt: String, image: ScanImage): Pair<GenerateContentResponse, Int> {
             check(cloudConfigured) { "Cloud is not configured on this build" }
             val bytes = image.jpeg.size + prompt.toByteArray().size
             val r = try {
                 cloudJson(schema).generateContent(content { inlineData(image.jpeg, "image/jpeg"); text(prompt) })
             } catch (e: Exception) {
-                if (!Regex("app ?check", RegexOption.IGNORE_CASE).containsMatchIn(e.toString())) onSend(bytes)
+                if (!appCheck(e)) onSend(bytes, 0)
                 throw e
             }
-            onSend(bytes)
+            onSend(bytes, tokensOf(r))
             return r to bytes
         }
         override suspend fun list(image: ScanImage) = send(cloudScanSchema, SCAN_PROMPT, image).let { (r, n) -> parseList(r.text, sourceOf(r.inferenceSource), n) }
@@ -149,7 +159,7 @@ object Ai {
         )
     }
 
-    data class Line(val room: String, val kind: String, val name: String, val count: Int, val source: Source)
+    data class Line(val room: String, val kind: String, val name: String, val count: Int, val source: Source, val tokens: Int)
 
     suspend fun parseLine(line: String): Line {
         val r = lineModel.generateContent("The owner of a home that was lost is describing one belonging from memory. Turn it into fields. \"name\" is the item as the owner described it, short, with brand or model if they said one. Use room \"other\" if they did not say a room. Do not add anything they did not say.\n\nOwner: \"$line\"")
@@ -160,6 +170,7 @@ object Ai {
             name = o.optString("name").ifBlank { line },
             count = o.optInt("count", 1).coerceAtLeast(1),
             source = if (r.inferenceSource == InferenceSource.ON_DEVICE) Source.ON_DEVICE else Source.IN_CLOUD,
+            tokens = if (r.inferenceSource == InferenceSource.IN_CLOUD) tokensOf(r) else 0,
         )
     }
 
@@ -171,8 +182,22 @@ object Ai {
         )
     }
 
-    /** [source] is where the call really ran, from the response's inferenceSource (null when the response didn't say). */
-    class Identified(val candidates: List<Candidate>, val sources: List<Link>, val bytesSent: Int, val source: Source? = null)
+    /**
+     * [source] is where the call really ran, from the response's inferenceSource (null when the response didn't say).
+     * [read] holds the shop pages URL context actually retrieved.
+     */
+    class Identified(val candidates: List<Candidate>, val sources: List<Link>, val bytesSent: Int, val source: Source?, val read: List<String>)
+
+    /** Candidates plus the proof: search sources and the shop pages URL context read. */
+    private fun grounded(r: GenerateContentResponse, bytes: Int): Identified {
+        val candidates = parseCandidates(r.text ?: "")
+        check(candidates.isNotEmpty()) { "No match found" }
+        val c0 = r.candidates.firstOrNull()
+        val links = c0?.groundingMetadata?.groundingChunks.orEmpty().mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
+        val read = c0?.urlContextMetadata?.urlMetadata.orEmpty().mapNotNull { u -> u.retrievedUrl?.takeIf { u.urlRetrievalStatus == UrlRetrievalStatus.SUCCESS } }
+        val source = when (r.inferenceSource) { InferenceSource.ON_DEVICE -> Source.ON_DEVICE; InferenceSource.IN_CLOUD -> Source.IN_CLOUD; else -> null }
+        return Identified(candidates, links, bytes, source, read)
+    }
 
     fun identifyPrompt(kind: String, label: String?, printed: String) = """This cropped photo shows one household item (${label ?: kind}) that was lost in a fire, flood or burglary. The owner must list it on a home insurance contents claim.
 ${if (printed.isNotEmpty()) "Text printed on the item: \"$printed\". Treat it as the strongest evidence.\n" else ""}Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match.
@@ -182,7 +207,7 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
 
     /** Only the owner-approved crop and the text read from it on this phone are sent. */
     /** [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal). */
-    suspend fun identify(crop: Bitmap, kind: String, label: String?, printed: String, onSend: (Int) -> Unit): Identified {
+    suspend fun identify(crop: Bitmap, kind: String, label: String?, printed: String, onSend: (Int, Int) -> Unit): Identified {
         check(cloudConfigured) { "Cloud is not configured on this build" }
         val bytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 85, it) }.size() + printed.toByteArray().size
         val r = try {
@@ -191,15 +216,11 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
                 text(identifyPrompt(kind, label, printed))
             })
         } catch (e: Exception) {
-            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes)
+            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, 0)
             throw e
         }
-        onSend(bytes)
-        val candidates = parseCandidates(r.text ?: "")
-        check(candidates.isNotEmpty()) { "No match found" }
-        val links = r.candidates.firstOrNull()?.groundingMetadata?.groundingChunks.orEmpty()
-            .mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
-        return Identified(candidates, links, bytes)
+        onSend(bytes, tokensOf(r))
+        return grounded(r, bytes)
     }
 
     fun shopPrompt(words: String) = """The owner of a home lost in a fire, flood or burglary must list one belonging on a home insurance contents claim. In their own words it was: "$words".
@@ -210,22 +231,52 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
 
     /** Search shops by the owner's own words: ONLY_IN_CLOUD with Google Search. Only these words leave; no photo, no list. */
     /** [onSend] hears the bytes once the words have gone out: on a reply, or on a failure after sending (not an App Check refusal). */
-    suspend fun searchShops(words: String, onSend: (Int) -> Unit): Identified {
+    suspend fun searchShops(words: String, onSend: (Int, Int) -> Unit): Identified {
         check(cloudConfigured) { "Cloud is not configured on this build" }
         val bytes = words.toByteArray(Charsets.UTF_8).size
         val r = try {
             identifyModel.generateContent(shopPrompt(words))
         } catch (e: Exception) {
-            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes)
+            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, 0)
             throw e
         }
-        onSend(bytes)
-        val candidates = parseCandidates(r.text ?: "")
-        check(candidates.isNotEmpty()) { "No match found" }
-        val links = r.candidates.firstOrNull()?.groundingMetadata?.groundingChunks.orEmpty()
-            .mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
-        val source = when (r.inferenceSource) { InferenceSource.ON_DEVICE -> Source.ON_DEVICE; InferenceSource.IN_CLOUD -> Source.IN_CLOUD; else -> null }
-        return Identified(candidates, links, bytes, source)
+        onSend(bytes, tokensOf(r))
+        return grounded(r, bytes)
+    }
+
+    /** Cloud writes it; offline (or with the API off) the SDK falls back to the on-device model. No response schema. */
+    private val letterModel by lazy {
+        ai.generativeModel(
+            modelName = BuildConfig.CLOUD_MODEL,
+            generationConfig = generationConfig { temperature = 0.3f },
+            onDeviceConfig = OnDeviceConfig(mode = if (cloudConfigured) InferenceMode.PREFER_IN_CLOUD else InferenceMode.ONLY_ON_DEVICE),
+        )
+    }
+
+    class Letter(val text: String, val source: Source, val bytesSent: Int, val tokens: Int)
+
+    /**
+     * Streams the letter into [onText]. Where it ran comes from the responses. [onSend] hears the prompt's bytes and the
+     * tokens only when it ran in the cloud: on a finished reply, or on a failure after a chunk had come back from the cloud.
+     */
+    suspend fun writeLetter(prompt: String, onText: (String) -> Unit, onSend: (Int, Int) -> Unit): Letter {
+        val bytes = prompt.toByteArray(Charsets.UTF_8).size
+        val text = StringBuilder()
+        var where: InferenceSource? = null
+        var tokens = 0
+        try {
+            letterModel.generateContentStream(prompt).collect { c ->
+                c.inferenceSource?.let { where = it }
+                c.usageMetadata?.let { tokens = it.totalTokenCount }
+                c.text?.let { text.append(it); onText(text.toString()) }
+            }
+        } catch (e: Exception) {
+            if (where == InferenceSource.IN_CLOUD && e !is kotlinx.coroutines.CancellationException) onSend(bytes, tokens)
+            throw e
+        }
+        val source = sourceOf(where)
+        if (source == Source.IN_CLOUD) onSend(bytes, tokens)
+        return Letter(text.toString(), source, if (source == Source.IN_CLOUD) bytes else 0, if (source == Source.IN_CLOUD) tokens else 0)
     }
 
     /** Printed text on the item (brand, model, a label), read with ML Kit on this phone. "" when none. */

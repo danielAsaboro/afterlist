@@ -3,6 +3,7 @@ import UIKit
 import FirebaseCore
 import FirebaseAppCheck
 import FirebaseAILogic
+import FoundationModels
 
 /// The cloud half. An owner-drawn crop of one item, plus its name; and, only on an iPhone with no on-device model and
 /// only for a batch the owner said yes to, the downscaled photo for the scan.
@@ -29,8 +30,37 @@ enum Cloud {
         var candidates: [Candidate]
         var sources: [Price.Link]
         var bytesSent: Int
+        var tokens: Int
+        /// Shop pages URL context really read, from the first candidate's metadata.
+        var read: [String]
         /// `generativeModel` only calls the cloud, so every reply here really ran there.
         var source: Source = .inCloud
+        /// True when URL context read this candidate's page (host without www, path without trailing slash).
+        func pageRead(_ c: Candidate) -> Bool { !c.url.isEmpty && read.contains { Cloud.urlKey($0) == Cloud.urlKey(c.url) } }
+    }
+
+    static func urlKey(_ u: String) -> String {
+        guard let x = URL(string: u), var host = x.host() else { return u }
+        if host.hasPrefix("www.") { host.removeFirst(4) }
+        var path = x.path(percentEncoded: true)
+        if path.hasSuffix("/") { path.removeLast() }
+        return host + (x.port.map { ":\($0)" } ?? "") + path
+    }
+
+    /// Tokens the cloud billed for a reply, from its own usage metadata.
+    static func tokens(_ r: GenerateContentResponse) -> Int { r.usageMetadata?.totalTokenCount ?? 0 }
+
+    /// Candidates plus the proof: search sources and the shop pages URL context actually read.
+    private static func grounded(_ r: GenerateContentResponse, bytes: Int) throws -> Identified {
+        let candidates = parseCandidates(r.text ?? "")
+        guard !candidates.isEmpty else { throw CloudError.noMatch }
+        let c0 = r.candidates.first
+        let links = (c0?.groundingMetadata?.groundingChunks ?? []).compactMap { c -> Price.Link? in
+            guard let uri = c.web?.uri else { return nil }
+            return Price.Link(title: c.web?.title ?? uri, uri: uri)
+        }
+        let read = (c0?.urlContextMetadata?.urlMetadata ?? []).compactMap { $0.retrievalStatus == .success ? $0.retrievedURL?.absoluteString : nil }
+        return Identified(candidates: candidates, sources: Array(links.prefix(3)), bytesSent: bytes, tokens: tokens(r), read: read)
     }
 
     static func identifyPrompt(kind: String, label: String?, printed: String) -> String {
@@ -45,7 +75,7 @@ enum Cloud {
 
     /// Only the owner-approved crop and the text read from it on this iPhone are sent.
     /// [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal).
-    @MainActor static func identify(crop: UIImage, kind: String, label: String?, printed: String, onSend: @MainActor (Int) -> Void) async throws -> Identified {
+    @MainActor static func identify(crop: UIImage, kind: String, label: String?, printed: String, onSend: @MainActor (Int, Int) -> Void) async throws -> Identified {
         guard configured else { throw CloudError.notConfigured }
         let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
         let gm = ai.generativeModel(modelName: model, tools: [.googleSearch(), .urlContext()])
@@ -53,17 +83,11 @@ enum Cloud {
         let bytes = jpeg.count + printed.utf8.count
         let r: GenerateContentResponse
         do { r = try await gm.generateContent(crop, identifyPrompt(kind: kind, label: label, printed: printed)) } catch {
-            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes) }
+            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0) }
             throw error
         }
-        onSend(bytes)
-        let candidates = parseCandidates(r.text ?? "")
-        guard !candidates.isEmpty else { throw CloudError.noMatch }
-        let links = (r.candidates.first?.groundingMetadata?.groundingChunks ?? []).compactMap { c -> Price.Link? in
-            guard let uri = c.web?.uri else { return nil }
-            return Price.Link(title: c.web?.title ?? uri, uri: uri)
-        }
-        return Identified(candidates: candidates, sources: Array(links.prefix(3)), bytesSent: bytes)
+        onSend(bytes, tokens(r))
+        return try grounded(r, bytes: bytes)
     }
 
     /// Same prompt as the web's SHOP_PROMPT (src/firebase.ts).
@@ -80,24 +104,18 @@ enum Cloud {
     /// Only the owner's own words (shown to them first) go to Google Search; no photo, no audio.
     /// [onSend] hears the bytes once the words have gone out: on a reply, or on a failure after sending (not an App Check refusal),
     /// the same rule as the cloud scan.
-    @MainActor static func searchShops(words: String, onSend: @MainActor (Int) -> Void) async throws -> Identified {
+    @MainActor static func searchShops(words: String, onSend: @MainActor (Int, Int) -> Void) async throws -> Identified {
         guard configured else { throw CloudError.notConfigured }
         let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
         let gm = ai.generativeModel(modelName: model, tools: [.googleSearch(), .urlContext()])
         let bytes = words.utf8.count
         let r: GenerateContentResponse
         do { r = try await gm.generateContent(shopPrompt(words)) } catch {
-            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes) }
+            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0) }
             throw error
         }
-        onSend(bytes)
-        let candidates = parseCandidates(r.text ?? "")
-        guard !candidates.isEmpty else { throw CloudError.noMatch }
-        let links = (r.candidates.first?.groundingMetadata?.groundingChunks ?? []).compactMap { c -> Price.Link? in
-            guard let uri = c.web?.uri else { return nil }
-            return Price.Link(title: c.web?.title ?? uri, uri: uri)
-        }
-        return Identified(candidates: candidates, sources: Array(links.prefix(3)), bytesSent: bytes)
+        onSend(bytes, tokens(r))
+        return try grounded(r, bytes: bytes)
     }
 
     /// Spoken or typed line → fields through Firebase hybrid: Apple's on-device model first, Gemini as fallback.
@@ -114,18 +132,49 @@ enum Cloud {
 
     /// Same prompts and schemas as the on-device scan, cloud only. [onSend] hears each request that went out,
     /// on a reply or on a failure after sending; an App Check refusal comes before the request and counts nothing.
-    @MainActor static func scanner(onSend: @escaping @MainActor (Int) -> Void) -> ScanRunner { CloudScan(onSend: onSend) }
+    @MainActor static func scanner(onSend: @escaping @MainActor (Int, Int) -> Void) -> ScanRunner { CloudScan(onSend: onSend) }
+
+    struct Written: Sendable { var text: String; var source: Source; var bytesSent: Int; var tokens: Int }
+
+    /// Cover letter, cloud first: Gemini writes it; offline (or with the API off) the SDK falls back to Apple's on-device model.
+    /// Streams the text so far into [onText]. [onSend] hears the bytes and tokens only when the reply came from the cloud.
+    /// Without Firebase, the on-device model writes it directly.
+    @MainActor static func writeLetter(_ prompt: String, onText: @MainActor (String) -> Void, onSend: @MainActor (Int, Int) -> Void) async throws -> Written {
+        guard configured else {
+            var text = ""
+            for try await s in LanguageModelSession().streamResponse(to: prompt) { text = s.content; onText(text) }
+            return Written(text: text, source: .onDevice, bytesSent: 0, tokens: 0)
+        }
+        let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
+        let session = ai.generativeModelSession(model: .hybridModel(primary: .geminiModel(name: model), secondary: .systemModel()))
+        var text = ""
+        var last: GenerateContentResponse?
+        for try await s in session.streamResponse(to: prompt, options: GenerationConfig(temperature: 0.3)) { text = s.content; last = s.rawResponse; onText(text) }
+        guard let last, !text.isEmpty else { throw CloudError.empty }
+        // The SDK stamps on-device responses with this model name (FirebaseAI SystemLanguageModel+LanguageModel.swift).
+        let source: Source = last.modelVersion.hasPrefix("apple-foundation-models") ? .onDevice : .inCloud
+        let bytes = source == .inCloud ? prompt.utf8.count : 0
+        let t = source == .inCloud ? tokens(last) : 0
+        if bytes > 0 { onSend(bytes, t) }
+        return Written(text: text, source: source, bytesSent: bytes, tokens: t)
+    }
 
     enum CloudError: LocalizedError {
-        case notConfigured, noMatch
-        var errorDescription: String? { self == .notConfigured ? "Cloud is not configured on this build" : "No match found" }
+        case notConfigured, noMatch, empty
+        var errorDescription: String? {
+            switch self {
+            case .notConfigured: "Cloud is not configured on this build"
+            case .noMatch: "No match found"
+            case .empty: "Nothing came back"
+            }
+        }
     }
 }
 
 /// This SDK class only calls the cloud, so every reply really ran there.
 @MainActor private struct CloudScan: ScanRunner {
     let runsOn = Source.inCloud
-    let onSend: @MainActor (Int) -> Void
+    let onSend: @MainActor (Int, Int) -> Void
 
     private func send(_ schema: Schema, _ prompt: String, _ image: ScanImage) async throws -> String {
         guard Cloud.configured else { throw Cloud.CloudError.notConfigured }
@@ -134,10 +183,10 @@ enum Cloud {
         let bytes = image.jpeg.count + prompt.utf8.count
         let r: GenerateContentResponse
         do { r = try await gm.generateContent(InlineDataPart(data: image.jpeg, mimeType: "image/jpeg"), prompt) } catch {
-            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes) }
+            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0) }
             throw error
         }
-        onSend(bytes)
+        onSend(bytes, Cloud.tokens(r))
         return r.text ?? "{}"
     }
 

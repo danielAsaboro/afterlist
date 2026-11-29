@@ -296,6 +296,7 @@ struct PriceSheet: View {
                                     Spacer()
                                     Text(usd(c.usd)).bold().monospacedDigit()
                                 }
+                                HStack(spacing: 6) { SourceTag(source: r.source); if r.pageRead(c) { Tag(text: "Shop page read") } }
                                 if !c.why.isEmpty { Text(c.why).font(.subheadline).foregroundStyle(Pal.ink2) }
                                 HStack {
                                     Button("This one") { choose(c, .exact, r) }.buttonStyle(SoftPill(selected: true))

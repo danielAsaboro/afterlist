@@ -389,3 +389,5 @@ dialog.sheet { width: min(520px, 94vw); }
 .find, .find > * { min-width: 0; }
 #find-result, #price-result { overflow-wrap: anywhere; }
 .search-count + .items-meta { margin-top: var(--s3); }
+.letter-text { white-space: pre-wrap; font: inherit; line-height: 1.5; margin: 0; max-height: 50vh; overflow: auto; padding: var(--s3) var(--s4); border-radius: 16px; background: var(--soft); }
+.letter-text:empty { display: none; }

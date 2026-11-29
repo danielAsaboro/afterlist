@@ -82,11 +82,16 @@ function sourceOf(r: { inferenceSource?: string }): Source {
 }
 
 type Model = ReturnType<typeof getGenerativeModel>;
+type Reply = { usageMetadata?: { totalTokenCount?: number } };
+/** Tokens the cloud billed for a reply, from its own usage metadata. */
+export const tokensOf = (r: Reply) => r.usageMetadata?.totalTokenCount ?? 0;
+/** Sends bytes once the request has gone out, and the reply's tokens when one came back. */
+export type OnSend = (bytes: number, tokens?: number) => void;
 /**
  * [onSend] hears the bytes of each cloud request that went out: on a reply, or on a failure after the
  * request was made. An App Check refusal happens before the request, so nothing left and nothing is counted.
  */
-async function pass(m: Model, prompt: string, base64: string, onSend?: (bytes: number) => void): Promise<Pass> {
+async function pass(m: Model, prompt: string, base64: string, onSend?: OnSend): Promise<Pass> {
   const sent = onSend ? callBytes(base64, prompt) : 0;
   let r;
   try {
@@ -95,7 +100,7 @@ async function pass(m: Model, prompt: string, base64: string, onSend?: (bytes: n
     if (!/appCheck\//.test((e as Error).message)) onSend?.(sent);
     throw e;
   }
-  onSend?.(sent);
+  onSend?.(sent, tokensOf(r.response));
   return { text: r.response.text(), source: sourceOf(r.response), bytesSent: sent };
 }
 
@@ -107,7 +112,7 @@ export const deviceScan: Runner = {
 };
 
 /** Sends the downscaled photo (the same JPEG the on-device scan reads) twice: list, then count. */
-export const cloudScan = (onSend: (bytes: number) => void): Runner => ({
+export const cloudScan = (onSend: OnSend): Runner => ({
   where: 'in_cloud',
   list: async (b) => { if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment'); return pass(cloudJson(cloudScanSchema), SCAN_PROMPT, b, onSend); },
   count: (b, kinds) => pass(cloudJson(cloudCountSchema(kinds)), COUNT_PROMPT, b, onSend),
@@ -169,10 +174,22 @@ Reply with only this JSON, no prose:
 {"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
 Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words. If you cannot find the exact product, give the closest comparable new products.`;
 
-export interface Identified { candidates: Candidate[]; sources: { title: string; uri: string }[]; source: Source; bytesSent: number; searchHtml?: string }
+export interface Identified { candidates: Candidate[]; sources: { title: string; uri: string }[]; source: Source; bytesSent: number; searchHtml?: string; tokens: number; read: string[] }
+
+type Grounded = { text(): string; inferenceSource?: string; usageMetadata?: { totalTokenCount?: number }; candidates?: { groundingMetadata?: { groundingChunks?: { web?: { uri?: string; title?: string } }[]; searchEntryPoint?: { renderedContent?: string } }; urlContextMetadata?: { urlMetadata?: { retrievedUrl?: string; urlRetrievalStatus?: string }[] } }[] };
+/** Candidates plus the proof: search sources, the Search suggestion, and the shop pages URL context actually read. */
+function grounded(res: Grounded, bytesSent: number): Identified {
+  const candidates = parseCandidates(res.text());
+  if (!candidates.length) throw new Error('No match found');
+  const c0 = res.candidates?.[0];
+  const meta = c0?.groundingMetadata;
+  const sources = (meta?.groundingChunks ?? []).flatMap((c) => (c.web?.uri ? [{ title: c.web.title ?? c.web.uri, uri: c.web.uri }] : [])).slice(0, 3);
+  const read = (c0?.urlContextMetadata?.urlMetadata ?? []).flatMap((u) => (u.retrievedUrl && u.urlRetrievalStatus === 'URL_RETRIEVAL_STATUS_SUCCESS' ? [u.retrievedUrl] : []));
+  return { candidates, sources, source: sourceOf(res), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent, tokens: tokensOf(res), read };
+}
 
 /** [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal). */
-export async function identifyItem(cropBase64: string, kind: string, label: string | undefined, printed: string, onSend: (bytes: number) => void): Promise<Identified> {
+export async function identifyItem(cropBase64: string, kind: string, label: string | undefined, printed: string, onSend: OnSend): Promise<Identified> {
   if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment');
   const bytesSent = Math.round((cropBase64.length * 3) / 4) + new Blob([printed]).size;
   let r;
@@ -182,12 +199,8 @@ export async function identifyItem(cropBase64: string, kind: string, label: stri
     if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
     throw e;
   }
-  onSend(bytesSent);
-  const candidates = parseCandidates(r.response.text());
-  if (!candidates.length) throw new Error('No match found');
-  const meta = r.response.candidates?.[0]?.groundingMetadata;
-  const sources = (meta?.groundingChunks ?? []).flatMap((c) => (c.web?.uri ? [{ title: c.web.title ?? c.web.uri, uri: c.web.uri }] : [])).slice(0, 3);
-  return { candidates, sources, source: sourceOf(r.response), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent };
+  onSend(bytesSent, tokensOf(r.response));
+  return grounded(r.response, bytesSent);
 }
 
 // ---------- 4. Search shops by the owner's words: ONLY_IN_CLOUD with Google Search. ----------
@@ -199,7 +212,7 @@ Reply with only this JSON, no prose:
 Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words.`;
 
 /** [onSend] hears the bytes once the request has gone out, on a reply or on a failure after sending (not on an App Check refusal). */
-export async function searchShops(words: string, onSend: (bytes: number) => void): Promise<Identified> {
+export async function searchShops(words: string, onSend: OnSend): Promise<Identified> {
   if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment');
   const bytesSent = new Blob([words]).size;
   let r;
@@ -209,12 +222,30 @@ export async function searchShops(words: string, onSend: (bytes: number) => void
     if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
     throw e;
   }
-  onSend(bytesSent);
-  const candidates = parseCandidates(r.response.text());
-  if (!candidates.length) throw new Error('No match found');
-  const meta = r.response.candidates?.[0]?.groundingMetadata;
-  const sources = (meta?.groundingChunks ?? []).flatMap((c) => (c.web?.uri ? [{ title: c.web.title ?? c.web.uri, uri: c.web.uri }] : [])).slice(0, 3);
-  return { candidates, sources, source: sourceOf(r.response), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent };
+  onSend(bytesSent, tokensOf(r.response));
+  return grounded(r.response, bytesSent);
+}
+
+// ---------- 5. Cover letter: PREFER_IN_CLOUD, streamed. Only the kept list (rooms, names, counts, prices). ----------
+// Cloud writes it; offline (or with the API off) the SDK falls back to the on-device model.
+// The owner's name, insurer and policy number never leave: they replace placeholders afterwards (letter.ts).
+const letterModel = getGenerativeModel(ai, {
+  mode: cloudConfigured ? InferenceMode.PREFER_IN_CLOUD : InferenceMode.ONLY_ON_DEVICE,
+  onDeviceParams: { createOptions: textOptions },
+  inCloudParams: { model: CLOUD_MODEL, generationConfig: { temperature: 0.3 } },
+});
+
+export interface Letter { text: string; source: Source; bytesSent: number; tokens: number }
+/** Streams the letter into [onText]. [onSend] hears the bytes once the request went to the cloud (not when it ran on device). */
+export async function writeLetter(prompt: string, onText: (soFar: string) => void, onSend: OnSend): Promise<Letter> {
+  const r = await letterModel.generateContentStream(prompt);
+  let text = '';
+  for await (const chunk of r.stream) { text += chunk.text(); onText(text); }
+  const res = await r.response;
+  const source = sourceOf(res);
+  const bytesSent = source === 'in_cloud' ? new Blob([prompt]).size : 0;
+  if (bytesSent) onSend(bytesSent, tokensOf(res));
+  return { text, source, bytesSent, tokens: source === 'in_cloud' ? tokensOf(res) : 0 };
 }
 
 /** A cloud failure in words the owner can act on; the SDK's own message is long and technical. */
