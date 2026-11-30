@@ -40,7 +40,6 @@ import kotlinx.coroutines.launch
 import java.text.NumberFormat
 import java.util.Locale
 
-fun usd(v: Double): String = NumberFormat.getCurrencyInstance(Locale.US).apply { maximumFractionDigits = 0 }.format(v)
 fun bytes(n: Int) = if (n < 1024) "$n bytes" else "%.1f KB".format(n / 1024.0)
 
 class MainActivity : ComponentActivity() {
@@ -142,24 +141,62 @@ fun BottomBar(tab: Tab, onTab: (Tab) -> Unit) {
     }
 }
 
-/** Add an item from memory: typed words become fields (on this phone first; only these words may go to the cloud). */
+/**
+ * Add an item from memory in two steps: the words become fields to check and correct, then the item is added.
+ * Read by the on-device model if there is one, else by fixed rules on this phone. Only on "Tidy with cloud AI",
+ * after the owner has seen them, do the words go to the cloud.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddLineSheet(vm: AppViewModel, onClose: () -> Unit) {
     var line by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var working by remember { mutableStateOf(false) }
+    var read by remember { mutableStateOf<Ai.Line?>(null) }
+    var readFor by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf("") }
+    var room by remember { mutableStateOf("other") }
+    var count by remember { mutableStateOf("1") }
+    var price by remember { mutableStateOf("") }
+    var menu by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    fun show(r: Ai.Line) { read = r; readFor = line.trim(); name = r.name; room = r.room; count = r.count.toString(); price = r.usd?.let { if (it % 1.0 == 0.0) it.toLong().toString() else it.toString() } ?: "" }
+    val r = read?.takeIf { readFor == line.trim() }
     ModalBottomSheet(onDismissRequest = onClose, containerColor = pal.card, shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)) {
         Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("What you owned", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+            SheetTitle("What you owned", onClose)
             Field(line, { line = it }, placeholder = "Mum’s Yamaha piano, lounge")
+            if (r != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    r.source?.let { SourceTag(it) } ?: Tag("As typed · no AI")
+                    Text("Check and correct, then add.", fontSize = 13.sp, color = pal.ink2)
+                }
+                Field(name, { name = it }, label = "Name")
+                Box {
+                    SoftPill("Room: ${cap(room)}", Modifier.fillMaxWidth(), Ic.Chevron, iconTurn = 90f) { menu = true }
+                    DropdownMenu(menu, { menu = false }) { ROOMS.forEach { rm -> DropdownMenuItem({ Text(cap(rm)) }, { room = rm; menu = false }) } }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Field(count, { count = it.filter(Char::isDigit).take(2) }, label = "How many", modifier = Modifier.weight(1f), number = true)
+                    Field(price, { price = it.filter { c -> c.isDigit() || c == '.' } }, label = "Price each", modifier = Modifier.weight(1f), number = true, prefix = "$")
+                }
+                if (r.source == null && Ai.cloudConfigured) {
+                    Text("No on-device AI here. To let cloud AI tidy it, only your words are sent: “${line.trim()}”", fontSize = 13.sp, color = pal.ink2)
+                    SoftPill("Tidy with cloud AI", Modifier.fillMaxWidth(), enabled = !working) {
+                        val l = line.trim(); error = null; working = true
+                        scope.launch { runCatching { vm.tidyLine(l) }.onSuccess { t -> show(if (t.usd == null && r.usd != null) t.copy(usd = r.usd) else t) }.onFailure { error = it.message }; working = false }
+                    }
+                }
+            }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
-            DarkPill(if (working) "Adding…" else "Add to list", Modifier.fillMaxWidth(), Ic.Plus, enabled = line.isNotBlank() && !working) {
-                val l = line.trim(); error = null; working = true
-                scope.launch {
-                    runCatching { vm.addLine(l) }.onSuccess { onClose() }.onFailure { error = it.message }
-                    working = false
+            DarkPill(if (working) "Reading…" else "Add to list", Modifier.fillMaxWidth(), Ic.Plus, enabled = line.isNotBlank() && !working) {
+                val l = line.trim(); error = null
+                if (r == null) {
+                    working = true
+                    scope.launch { runCatching { vm.readLine(l) }.onSuccess { show(it) }.onFailure { error = it.message }; working = false }
+                } else {
+                    vm.addLine(l, r.copy(name = name.trim().ifBlank { r.name }, room = room, count = (count.toIntOrNull() ?: 1).coerceIn(1, 50), usd = price.toDoubleOrNull()?.takeIf { it > 0 }))
+                    onClose()
                 }
             }
         }

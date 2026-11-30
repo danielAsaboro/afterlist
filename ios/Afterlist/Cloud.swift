@@ -39,6 +39,20 @@ enum Cloud {
         return ai.generativeModel(modelName: model, generationConfig: gc, tools: [.googleSearch(), .urlContext()])
     }
 
+    /// Price lookups are simple and run in batches, so they think at the LOW level: less quota and a faster reply. No thought
+    /// summary ("How it matched" is only on identify and search shops). Older models that reject a level get none.
+    private static func priceModel() -> GenerativeModel {
+        let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
+        let gc = Config.takesThinkingLevel(model) ? GenerationConfig(temperature: 0.2, thinkingConfig: ThinkingConfig(thinkingLevel: .low)) : GenerationConfig(temperature: 0.2)
+        return ai.generativeModel(modelName: model, generationConfig: gc, tools: [.googleSearch(), .urlContext()])
+    }
+
+    /// Google's Search suggestion markup, which must be shown with grounded results (rendered isolated, see SearchSuggestion).
+    static func searchHtml(_ r: GenerateContentResponse) -> String? {
+        guard let h = r.candidates.first?.groundingMetadata?.searchEntryPoint?.renderedContent, !h.isEmpty else { return nil }
+        return h
+    }
+
     /// Firebase is configured only when GoogleService-Info.plist is bundled; otherwise the app is on-device only.
     static func configure() {
         guard Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist") != nil else { return }
@@ -65,6 +79,8 @@ enum Cloud {
         var thinking: String? = nil
         /// `generativeModel` only calls the cloud, so every reply here really ran there.
         var source: Source = .inCloud
+        /// Google Search suggestion markup to show with these results (Google requires it); nil when none came back.
+        var searchHtml: String? = nil
         /// True when URL context read this candidate's page (host without www, path without trailing slash).
         func pageRead(_ c: Candidate) -> Bool { !c.url.isEmpty && read.contains { Cloud.urlKey($0) == Cloud.urlKey(c.url) } }
     }
@@ -79,6 +95,9 @@ enum Cloud {
 
     /// Tokens the cloud billed for a reply, from its own usage metadata.
     static func tokens(_ r: GenerateContentResponse) -> Int { r.usageMetadata?.totalTokenCount ?? 0 }
+    /// Prompt tokens Gemini served from its implicit cache, as the reply reports them (0 when nothing was reused).
+    /// Prompts put the fixed instructions first so a hit is possible; most are below the cache's minimum size, so this is usually 0.
+    static func cached(_ r: GenerateContentResponse) -> Int { r.usageMetadata?.cachedContentTokenCount ?? 0 }
 
     /// Candidates plus the proof: search sources and the shop pages URL context actually read.
     private static func grounded(_ r: GenerateContentResponse, bytes: Int) throws -> Identified {
@@ -91,59 +110,64 @@ enum Cloud {
         }
         let read = (c0?.urlContextMetadata?.urlMetadata ?? []).compactMap { $0.retrievalStatus == .success ? $0.retrievedURL?.absoluteString : nil }
         let thinking = r.thoughtSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return Identified(candidates: candidates, sources: Array(links.prefix(3)), bytesSent: bytes, tokens: tokens(r), read: read, thinking: thinking?.isEmpty == false ? thinking : nil)
+        return Identified(candidates: candidates, sources: Array(links.prefix(3)), bytesSent: bytes, tokens: tokens(r), read: read, thinking: thinking?.isEmpty == false ? thinking : nil, searchHtml: searchHtml(r))
     }
 
+    /// Fixed instructions first, the item last, so identify calls share their opening text (see `cached`). Same as the web's IDENTIFY_PROMPT.
     static func identifyPrompt(kind: String, label: String?, printed: String) -> String {
         """
-        This cropped photo shows one household item (\(label ?? kind)) that was lost in a fire, flood or burglary. The owner must list it on a home insurance contents claim.
-        \(printed.isEmpty ? "" : "Text printed on the item: \"\(printed)\". Treat it as the strongest evidence.\n")Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match.
+        The owner of a home lost in a fire, flood or burglary must list one household item on a home insurance contents claim. The photo is a crop of that item.
+        Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match. If text printed on the item is given below, treat it as the strongest evidence.
         Reply with only this JSON, no prose:
         {"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
         Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words. If you cannot find the exact product, give the closest comparable new products.
-        """
+
+        Item: \(label ?? kind)
+        """ + (printed.isEmpty ? "" : "\nText printed on the item: \"\(printed)\"")
     }
 
     /// Only the owner-approved crop and the text read from it on this iPhone are sent.
     /// [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal).
-    @MainActor static func identify(crop: UIImage, kind: String, label: String?, printed: String, onSend: @MainActor (Int, Int) -> Void) async throws -> Identified {
+    @MainActor static func identify(crop: UIImage, kind: String, label: String?, printed: String, onSend: @MainActor (Int, Int, Int) -> Void) async throws -> Identified {
         guard configured else { throw CloudError.notConfigured }
         let gm = identifyModel()
         let jpeg = crop.jpegData(compressionQuality: 0.85) ?? Data()
         let bytes = jpeg.count + printed.utf8.count
         let r: GenerateContentResponse
-        do { r = try await gm.generateContent(crop, identifyPrompt(kind: kind, label: label, printed: printed)) } catch {
-            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0) }
+        do { r = try await gm.generateContent(identifyPrompt(kind: kind, label: label, printed: printed), crop) } catch {
+            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0, 0) }
             throw error
         }
-        onSend(bytes, tokens(r))
+        onSend(bytes, tokens(r), cached(r))
         return try grounded(r, bytes: bytes)
     }
 
-    /// Same prompt as the web's SHOP_PROMPT (src/firebase.ts).
+    /// Fixed instructions first, the owner's words last (see `cached`). Same as the web's SHOP_PROMPT.
     static func shopPrompt(_ words: String) -> String {
         """
-        The owner of a home lost in a fire, flood or burglary must list one belonging on a home insurance contents claim. In their own words it was: "\(words)".
+        The owner of a home lost in a fire, flood or burglary must list one belonging on a home insurance contents claim. Their own words for it are at the end.
         Find that product, or if it is not specific enough, the closest comparable new products. Search shops and the maker's catalogue.
         Reply with only this JSON, no prose:
         {"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
         Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words.
+
+        In their own words: "\(words)"
         """
     }
 
     /// Only the owner's own words (shown to them first) go to Google Search; no photo, no audio.
     /// [onSend] hears the bytes once the words have gone out: on a reply, or on a failure after sending (not an App Check refusal),
     /// the same rule as the cloud scan.
-    @MainActor static func searchShops(words: String, onSend: @MainActor (Int, Int) -> Void) async throws -> Identified {
+    @MainActor static func searchShops(words: String, onSend: @MainActor (Int, Int, Int) -> Void) async throws -> Identified {
         guard configured else { throw CloudError.notConfigured }
         let gm = identifyModel()
         let bytes = words.utf8.count
         let r: GenerateContentResponse
         do { r = try await gm.generateContent(shopPrompt(words)) } catch {
-            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0) }
+            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0, 0) }
             throw error
         }
-        onSend(bytes, tokens(r))
+        onSend(bytes, tokens(r), cached(r))
         return try grounded(r, bytes: bytes)
     }
 
@@ -154,25 +178,26 @@ enum Cloud {
         var bytesSent: Int
         /// This SDK class only calls the cloud, so every reply really ran there.
         var source: Source = .inCloud
+        var searchHtml: String? = nil
     }
 
     /// Suggest prices for kept items: cloud with Google Search. Only each item's name and room leave (Prices.batchWords), shown first; no photo.
     /// [onSend] hears the bytes once the words have gone out: on a reply, or on a failure after sending (not an App Check refusal).
-    @MainActor static func suggestPrices(_ batch: Prices.Batch, onSend: @MainActor (Int, Int) -> Void) async throws -> Suggestions {
+    @MainActor static func suggestPrices(_ batch: Prices.Batch, onSend: @MainActor (Int, Int, Int) -> Void) async throws -> Suggestions {
         guard configured else { throw CloudError.notConfigured }
-        let gm = identifyModel()
+        let gm = priceModel()
         let bytes = Prices.batchWords(batch).utf8.count
         let r: GenerateContentResponse
         do { r = try await gm.generateContent(Prices.prompt(batch.items.map(Prices.words))) } catch {
-            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0) }
+            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0, 0) }
             throw error
         }
-        onSend(bytes, tokens(r))
+        onSend(bytes, tokens(r), cached(r))
         let links = (r.candidates.first?.groundingMetadata?.groundingChunks ?? []).compactMap { c -> Price.Link? in
             guard let uri = c.web?.uri else { return nil }
             return Price.Link(title: c.web?.title ?? uri, uri: uri)
         }
-        return Suggestions(perItem: Prices.parse(r.text ?? "", count: batch.items.count), sources: Array(links.prefix(3)), bytesSent: bytes)
+        return Suggestions(perItem: Prices.parse(r.text ?? "", count: batch.items.count), sources: Array(links.prefix(3)), bytesSent: bytes, searchHtml: searchHtml(r))
     }
 
     /// A cloud failure in words the owner can act on (same wording as the web's cloudError).
@@ -185,16 +210,62 @@ enum Cloud {
         return d.count > 140 ? String(d.prefix(140)) + "…" : d
     }
 
-    /// Spoken or typed line → fields through Firebase hybrid: Apple's on-device model first, Gemini as fallback.
-    /// Only the owner's own words can fall back. Without Firebase, the on-device model is used directly.
-    static func parse(_ line: String) async throws -> (item: SpokenItem, source: Source) {
-        guard configured else { return (try await Scanner.parse(line), .onDevice) }
+    /// The owner's line read into fields. [source] is where a model ran, or nil when no model ran ("As typed": fixed rules
+    /// on this iPhone, `Line.swift`). [tokens] is set only for "Tidy with cloud AI".
+    struct ReadLine: Sendable { var fields: LineFields; var source: Source?; var tokens: Int = 0 }
+
+    private static func fields(_ line: String, _ r: SpokenItem) -> LineFields {
+        // The model has no price slot; a price the owner said is kept from the rules.
+        LineFields(room: r.room, kind: r.kind.rawValue, name: r.name.trimmingCharacters(in: .whitespaces).isEmpty ? line : r.name, count: min(50, max(1, r.count)), usd: Line.parse(line).usd)
+    }
+
+    /// Spoken or typed line → fields, never a dead end. With Apple's on-device model: that model, on this iPhone only
+    /// (Firebase's `systemModel` session, no cloud model given). Without one, or if it fails: fixed rules, no model.
+    /// Nothing is sent either way; the cloud reads the words only through `tidyLineInCloud`, on the owner's tap.
+    static func parse(_ line: String) async -> ReadLine {
+        if Scanner.availability == .available {
+            do {
+                if configured {
+                    let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
+                    let r = try await ai.generativeModelSession(model: .systemModel()).respond(to: Scanner.linePrompt(line), generating: SpokenItem.self)
+                    // The SDK stamps on-device responses with this model name (FirebaseAI SystemLanguageModel+LanguageModel.swift).
+                    if r.rawResponse.modelVersion.hasPrefix("apple-foundation-models") { return ReadLine(fields: fields(line, r.content), source: .onDevice) }
+                } else {
+                    return ReadLine(fields: fields(line, try await Scanner.parse(line)), source: .onDevice)
+                }
+            } catch { /* fall through to the rules */ }
+        }
+        return ReadLine(fields: Line.parse(line), source: nil)
+    }
+
+    /// Only on the owner's tap, after they have seen the exact words: the same prompt and fields from Gemini.
+    /// [onSend] hears the bytes once the words have gone out.
+    @MainActor static func tidyLineInCloud(_ line: String, onSend: @MainActor (Int, Int, Int) -> Void) async throws -> ReadLine {
+        guard configured else { throw CloudError.notConfigured }
+        let prompt = Scanner.linePrompt(line)
         let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
-        let session = ai.generativeModelSession(model: .hybridModel(primary: .systemModel(), secondary: .geminiModel(name: model)))
-        let r = try await session.respond(to: Scanner.linePrompt(line), generating: SpokenItem.self)
+        do {
+            let r = try await ai.generativeModelSession(model: .geminiModel(name: model)).respond(to: prompt, generating: SpokenItem.self)
+            let t = tokens(r.rawResponse)
+            onSend(prompt.utf8.count, t, cached(r.rawResponse))
+            return ReadLine(fields: fields(line, r.content), source: .inCloud, tokens: t)
+        } catch {
+            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(prompt.utf8.count, 0, 0) }
+            throw error
+        }
+    }
+
+    /// Printed text (read by Apple Vision on the crop) → make and model, through Firebase's on-device model only: no cloud
+    /// model is given, so nothing here can leave the iPhone. Firebase's on-device path takes text, not images, which is why
+    /// Vision reads the crop first. Returns the kept words and where the call ran (from the response, never assumed).
+    static func labelFields(_ text: String) async throws -> (printed: String, source: Source) {
+        guard configured else { throw CloudError.notConfigured }
+        let ai = FirebaseAI.firebaseAI(backend: .googleAI(), useLimitedUseAppCheckTokens: true)
+        let session = ai.generativeModelSession(model: .systemModel())
+        let r = try await session.respond(to: PrintedLabel.prompt(text), generating: LabelFields.self)
         // The SDK stamps on-device responses with this model name (FirebaseAI SystemLanguageModel+LanguageModel.swift).
-        let onDevice = r.rawResponse.modelVersion.hasPrefix("apple-foundation-models")
-        return (r.content, onDevice ? .onDevice : .inCloud)
+        guard r.rawResponse.modelVersion.hasPrefix("apple-foundation-models") else { throw CloudError.empty }
+        return (PrintedLabel.printed(make: r.content.make, model: r.content.model, from: text), .onDevice)
     }
 
     /// Same prompts and schemas as the on-device scan, cloud only. [onSend] hears each request that went out,
@@ -206,7 +277,7 @@ enum Cloud {
     /// Cover letter, cloud first: Gemini writes it; offline (or with the API off) the SDK falls back to Apple's on-device model.
     /// Streams the text so far into [onText]. [onSend] hears the bytes and tokens only when the reply came from the cloud.
     /// Without Firebase, the on-device model writes it directly.
-    @MainActor static func writeLetter(_ prompt: String, onText: @MainActor (String) -> Void, onSend: @MainActor (Int, Int) -> Void) async throws -> Written {
+    @MainActor static func writeLetter(_ prompt: String, onText: @MainActor (String) -> Void, onSend: @MainActor (Int, Int, Int) -> Void) async throws -> Written {
         guard configured else {
             var text = ""
             for try await s in LanguageModelSession().streamResponse(to: prompt) { text = s.content; onText(text) }
@@ -222,7 +293,7 @@ enum Cloud {
         let source: Source = last.modelVersion.hasPrefix("apple-foundation-models") ? .onDevice : .inCloud
         let bytes = source == .inCloud ? prompt.utf8.count : 0
         let t = source == .inCloud ? tokens(last) : 0
-        if bytes > 0 { onSend(bytes, t) }
+        if bytes > 0 { onSend(bytes, t, cached(last)) }
         return Written(text: text, source: source, bytesSent: bytes, tokens: t)
     }
 
@@ -250,7 +321,7 @@ enum Cloud {
         let gm = ai.generativeModel(modelName: Cloud.model, generationConfig: GenerationConfig(temperature: 0, responseMIMEType: "application/json", responseSchema: schema))
         let bytes = image.jpeg.count + prompt.utf8.count
         let r: GenerateContentResponse
-        do { r = try await gm.generateContent(InlineDataPart(data: image.jpeg, mimeType: "image/jpeg"), prompt) } catch {
+        do { r = try await gm.generateContent(prompt, InlineDataPart(data: image.jpeg, mimeType: "image/jpeg")) } catch {
             if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0) }
             throw error
         }

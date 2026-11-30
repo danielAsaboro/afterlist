@@ -62,6 +62,22 @@ describe('same Wi-Fi handoff', () => {
     expect(twice.shared).toHaveLength(1);
   });
 
+  it('carries each file hash, and skips a photo whose same file is already here under another id', () => {
+    const phone = [{ ...photo('p1'), hash: 'h1' }, { ...photo('p2'), hash: 'v', frame: 0 }, { ...photo('p3'), hash: 'v', frame: 1 }];
+    const b = outgoing(phone, new Map([['p1', 'AAAA'], ['p2', 'BBBB'], ['p3', 'CCCC']]), [], 'This phone', 'Phone');
+    expect(b.photos.map((x) => [x.photo.hash, x.photo.frame])).toEqual([['h1', undefined], ['v', 0], ['v', 1]]);
+    // The laptop added the same picture itself, and frame 0 of the same video.
+    const got = incoming(b, [{ ...photo('p7', 'This laptop'), hash: 'h1' }, { ...photo('p8', 'This laptop'), hash: 'v', frame: 0 }], [], 'This laptop', 'Laptop');
+    expect(got.added).toBe(1);
+    expect(got.photos.map((p) => p.id)).toEqual(['p7', 'p8', 'Phone:p3']);
+    expect(got.photos[2].hash).toBe('v');
+  });
+
+  it('a photo from an older app without a hash still arrives', () => {
+    const got = incoming(outgoing([photo('p1')], new Map([['p1', 'AAAA']]), [], 'This phone', 'Phone'), [{ ...photo('p1', 'This laptop'), hash: 'h' }], [], 'This laptop', 'Laptop');
+    expect(got.added).toBe(1);
+  });
+
   it('keeps device names usable inside ids, and bytes intact', () => {
     expect(cleanName('  Kitchen: laptop  ')).toBe('Kitchen laptop');
     const b = Uint8Array.from({ length: 70000 }, (_, i) => (i * 7) & 255);

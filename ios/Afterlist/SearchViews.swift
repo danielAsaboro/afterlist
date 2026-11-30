@@ -182,15 +182,13 @@ struct ShopSheet: View {
                     if let r = result {
                         HowMatched(thinking: r.thinking)
                         ForEach(r.candidates) { c in candidate(c, r) }
+                        SearchSuggestion(html: r.searchHtml)
                         HStack { Spacer(); Button("None of these") { dismiss() }.foregroundStyle(Pal.ink2) }
                     }
                 }
                 .padding(20)
             }
-            .background(Pal.card)
-            .navigationTitle("Search shops")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Close") { dismiss() } }
+            .sheetChrome("Search shops") { dismiss() }
         }
         .onAppear {
             targets = Array(Search.searchItems(words, model.view).filter { $0.item.decision != .reject }.prefix(5).map(\.item))

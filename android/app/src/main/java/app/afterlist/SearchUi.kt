@@ -230,10 +230,7 @@ fun ShopsSheet(vm: AppViewModel, words: String, onClose: () -> Unit) {
     val p = pal
     ModalBottomSheet(onDismissRequest = onClose, containerColor = p.card, shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Search shops", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).semantics { heading() })
-                TextButton(onClick = onClose) { Text("Close", color = p.ink) }
-            }
+            SheetTitle("Search shops", onClose)
             Column(Modifier.fillMaxWidth().background(p.soft, RoundedCornerShape(18.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Only these words leave your device, to Google Search (Firebase AI Logic, Gemini):", fontSize = 14.sp, color = p.ink2)
                 Text("“$words”", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
@@ -285,6 +282,7 @@ fun ShopsSheet(vm: AppViewModel, words: String, onClose: () -> Unit) {
                         }
                     }
                 }
+                SearchSuggestion(r.searchHtml)
                 TextButton(onClick = onClose) { Text("None of these", color = p.ink2) }
             }
         }

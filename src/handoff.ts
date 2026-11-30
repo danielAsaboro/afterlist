@@ -1,7 +1,9 @@
 /**
  * What one device hands another over the same Wi-Fi link: its photos (the small JPEGs read here, with what was
  * found in them) and its list. Pure, unit-tested. Ids from another device carry its name, "Mum's phone:p3",
- * so nothing clashes and a photo sent back home is recognised as already there.
+ * so nothing clashes and a photo sent back home is recognised as already there. Each photo also carries the
+ * SHA-256 of its original file (optional `hash`, `frame`; older apps leave them out and ignore them), so the
+ * same file added on both devices is recognised by content too. It goes only to the household's own device.
  */
 import type { Item, Photo, Seen, SharedList } from './inventory';
 import type { Sighting } from './group';
@@ -42,7 +44,10 @@ export function outgoing(photos: Photo[], jpegs: Map<string, string>, items: Ite
 /** Takes in what another device sent. Our own photos coming back are skipped; their ids become ours again. */
 export function incoming(b: Bundle, photos: Photo[], shared: Item[], here: string, me: string): { photos: Photo[]; jpegs: [string, string][]; shared: Item[]; added: number } {
   const dev = (d: string) => (d === me ? here : d);
-  const fresh = b.photos.filter((x) => !ours(x.photo.id, me));
+  // Recognised by content too: the same file (by hash, and frame for a video) already here under another id is skipped.
+  const have = new Map(photos.filter((p) => p.hash).map((p) => [`${p.hash}@${p.frame ?? ''}`, p.id]));
+  const dupe = (x: WirePhoto) => { const at = x.hash ? have.get(`${x.hash}@${x.frame ?? ''}`) : undefined; return at !== undefined && at !== x.id; };
+  const fresh = b.photos.filter((x) => !ours(x.photo.id, me) && !dupe(x.photo));
   const ids = new Set(fresh.map((x) => x.photo.id));
   const seen = (s: Seen): Seen => ({ ...s, id: home(s.id, me), photoId: home(s.photoId, me) });
   const items = b.list.items.map((i) => ({

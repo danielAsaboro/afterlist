@@ -1,5 +1,7 @@
 package app.afterlist
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,7 +24,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -70,7 +75,6 @@ fun Modifier.warmGradient() = drawBehind {
 }
 
 fun cap(s: String) = s.replaceFirstChar(Char::uppercase)
-fun plural(n: Int, one: String, many: String = one + "s") = "$n ${if (n == 1) one else many}"
 
 /** A white card on a soft shadow (an outline in dark mode, where shadows don't show). */
 @Composable
@@ -127,7 +131,7 @@ fun TogglePill(text: String, selected: Boolean, icon: ImageVector? = null, onCli
     val shape = RoundedCornerShape(50)
     val p = pal
     Row(
-        Modifier.height(38.dp).clip(shape).background(if (selected) p.ink else p.soft)
+        Modifier.heightIn(min = 48.dp).clip(shape).background(if (selected) p.ink else p.soft)
             .border(1.dp, if (selected) p.ink else p.rule, shape).clickable(onClick = onClick).padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -158,21 +162,59 @@ fun RoundIconButton(icon: ImageVector, contentDescription: String, onClick: () -
 fun ScreenTitle(text: String) = Text(text, fontSize = 30.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp, color = pal.ink)
 
 @Composable
-fun SectionLabel(text: String, modifier: Modifier = Modifier, action: String? = null, onAction: () -> Unit = {}) {
+fun SectionLabel(text: String, modifier: Modifier = Modifier, action: String? = null, info: HelpKey? = null, onAction: () -> Unit = {}) {
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp, color = pal.ink, modifier = Modifier.weight(1f))
+        Text(text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp, color = pal.ink, modifier = if (info == null) Modifier.weight(1f) else Modifier)
+        if (info != null) { InfoButton(info, pal.ink); Spacer(Modifier.weight(1f)) }
         if (action != null) Text(action, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = pal.ink2, modifier = Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onAction).padding(horizontal = 8.dp, vertical = 4.dp))
     }
 }
 
-/** A pushed screen's header: round back button, title, optional actions. */
+/** A pushed screen's header: round back button, title with its summary line, optional actions. */
 @Composable
-fun Header(title: String, onBack: () -> Unit, trailing: @Composable RowScope.() -> Unit = {}) {
+fun Header(title: String, onBack: () -> Unit, summary: String? = null, trailing: @Composable RowScope.() -> Unit = {}) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         RoundIconButton(Ic.Back, "Back", onBack)
         Spacer(Modifier.width(14.dp))
-        Text(title, fontSize = 24.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 24.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
+            if (summary != null) Text(summary, fontSize = 14.sp, color = pal.ink2)
+        }
         trailing()
+    }
+}
+
+/** A tab's title with its summary line (counts and totals), and an optional round action on the right. */
+@Composable
+fun PageTitle(title: String, summary: String? = null, trailing: @Composable RowScope.() -> Unit = {}) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            ScreenTitle(title)
+            if (summary != null) Text(summary, fontSize = 14.sp, color = pal.ink2)
+        }
+        trailing()
+    }
+}
+
+/** The small label over a group of cards, with its count or total on the right. */
+@Composable
+fun GroupLabel(title: String, aside: String? = null, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth().padding(top = 8.dp).semantics(mergeDescendants = true) { heading() }, verticalAlignment = Alignment.CenterVertically) {
+        Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = pal.ink2, modifier = Modifier.weight(1f))
+        if (aside != null) Text(aside, fontSize = 13.sp, color = pal.ink2)
+    }
+}
+
+/** What to do next when a page has nothing to show: icon, title, one line, then the actions (primary first). */
+@Composable
+fun EmptyState(icon: ImageVector, title: String, line: String, actions: @Composable ColumnScope.() -> Unit) {
+    Soft(Modifier.fillMaxWidth(), radius = 28.dp) {
+        Column(Modifier.padding(24.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Box(Modifier.size(56.dp).clip(CircleShape).background(pal.soft), contentAlignment = Alignment.Center) { Icon(icon, null, tint = pal.ink2, modifier = Modifier.size(26.dp)) }
+            Text(title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+            Text(line, fontSize = 14.sp, color = pal.ink2, textAlign = TextAlign.Center)
+            actions()
+        }
     }
 }
 
@@ -227,3 +269,50 @@ fun SourceTag(source: Source, ms: Long? = null) {
 @Composable
 fun rememberPhoto(vm: AppViewModel, id: String?): Bitmap? =
     produceState<Bitmap?>(null, id) { value = id?.let { withContext(Dispatchers.IO) { vm.bitmap(it) } } }.value
+
+/** A secondary action: a soft pill with a hairline (the room picker, Close on sheets). Never the screen's primary action. */
+@Composable
+fun SoftPill(text: String, modifier: Modifier = Modifier, icon: ImageVector? = null, enabled: Boolean = true, iconTurn: Float = 0f, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(50)
+    val p = pal
+    Row(
+        modifier.heightIn(min = 48.dp).alpha(if (enabled) 1f else 0.4f).clip(shape).background(p.soft).border(1.dp, p.rule, shape)
+            .clickable(enabled, role = androidx.compose.ui.semantics.Role.Button, onClick = onClick).padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
+    ) {
+        Text(text, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = p.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        icon?.let { Spacer(Modifier.width(8.dp)); Icon(it, null, tint = p.ink2, modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = iconTurn }) }
+    }
+}
+
+/** Every sheet's first line: a 22sp sentence-case title and a Close pill on the same line (design.md: Sheets). */
+@Composable
+fun SheetTitle(title: String, onClose: () -> Unit, closeText: String = "Close", closeEnabled: Boolean = true) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.3).sp, color = pal.ink, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).semantics { heading() })
+        Spacer(Modifier.width(12.dp))
+        SoftPill(closeText, enabled = closeEnabled, onClick = onClose)
+    }
+}
+
+/**
+ * The one sheet: a bottom sheet with the card colour and 32dp top corners, a title row, and scrolling content.
+ * [dragToClose] is off where the content itself is dragged (the crop box), so a drag never closes the sheet.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AppSheet(title: String, onClose: () -> Unit, closeText: String = "Close", closeEnabled: Boolean = true, dragToClose: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
+    ModalBottomSheet(
+        onDismissRequest = { if (closeEnabled) onClose() },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { closeEnabled || it != SheetValue.Hidden }),
+        sheetGesturesEnabled = dragToClose,
+        containerColor = pal.card,
+        shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
+    ) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            SheetTitle(title, onClose, closeText, closeEnabled)
+            content()
+        }
+    }
+}

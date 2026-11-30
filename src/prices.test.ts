@@ -42,6 +42,12 @@ describe('PRICE_PROMPT', () => {
     expect(p).toContain('1. sofa (living room)\n2. lamp (living room)');
     expect(p).toContain('"n":number,"make":string,"model":string,"usd":number,"url":string,"why":string');
   });
+  it('keeps the instructions identical across batches and puts the items last', () => {
+    const a = PRICE_PROMPT(['sofa (living room)']), b = PRICE_PROMPT(['kettle (kitchen)', 'toaster (kitchen)']);
+    const head = a.slice(0, a.indexOf('Items:'));
+    expect(b.startsWith(head)).toBe(true);
+    expect(a.endsWith('1. sofa (living room)')).toBe(true);
+  });
 });
 
 describe('parseSuggestions', () => {

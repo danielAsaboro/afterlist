@@ -18,11 +18,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -34,8 +36,9 @@ fun SettingsScreen(vm: AppViewModel) {
     var confirmWipe by remember { mutableStateOf(false) }
     var writing by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        ScreenTitle("Settings")
-        SectionLabel("On-device model", Modifier.padding(top = 12.dp))
+        val sentBytes = vm.sent.sumOf { it.bytes }
+        PageTitle("Settings", (if (vm.deviceReady) "On-device ready" else if (vm.canDownload) "Model not downloaded" else "No on-device model") + " · " + if (sentBytes > 0) "${bytes(sentBytes)} sent to cloud" else "Nothing sent to cloud")
+        SectionLabel("On-device model", Modifier.padding(top = 12.dp), info = HelpKey.MODEL)
         Soft(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -43,17 +46,34 @@ fun SettingsScreen(vm: AppViewModel) {
                     Spacer(Modifier.width(14.dp))
                     Text(vm.modelState, fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
                 }
+                vm.modelName?.let { Text("Model: $it", fontSize = 13.sp, color = pal.ink2) }
                 if (vm.canDownload) DarkPill("Download on-device model", Modifier.fillMaxWidth(), Ic.Export) { vm.download() }
+                HorizontalDivider(color = pal.rule)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Faster on-device model (preview)", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                        Text("Gemini Nano 4, on phones that have it. Still on this phone; off uses the stable model.", fontSize = 13.sp, color = pal.ink2)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(vm.fastModel, { vm.setFastModel(it) }, modifier = Modifier.semantics { contentDescription = "Faster on-device model (preview)" })
+                }
             }
         }
-        SectionLabel("Where your data went", Modifier.padding(top = 12.dp))
+        SectionLabel("Where your data went", Modifier.padding(top = 12.dp), info = HelpKey.DATA)
         Soft(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 LedgerRow(Ic.Phone, DeviceGreen, "Read on this phone", plural(vm.photos.count { it.status == "done" && it.source != Source.IN_CLOUD }, "photo"))
                 LedgerRow(Ic.Cloud, CloudBlue, "Sent to cloud", bytes(vm.sent.sumOf { it.bytes }))
                 LedgerRow(Ic.Check, DeviceGreen, "AI runs on this device", vm.runs.let { r -> if (r.all == 0) "—" else "${Math.round(100.0 * r.onDevice / r.all)}% · ${r.onDevice} of ${r.all}" })
+                GroupLabel("What was sent")
                 if (vm.sent.isEmpty()) Text("No photo has left this phone", fontSize = 13.sp, color = pal.ink2)
-                vm.sent.forEach { Text("${it.what} · ${bytes(it.bytes)}" + (if (it.tokens > 0) " · ${String.format(Locale.US, "%,d", it.tokens)} tokens" else ""), fontSize = 13.sp, color = pal.ink2) }
+                vm.sent.forEachIndexed { n, it ->
+                    if (n > 0) HorizontalDivider(color = pal.rule)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(it.what, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                        Text(bytes(it.bytes) + (if (it.tokens > 0) " · ${String.format(Locale.US, "%,d", it.tokens)} tokens" else "") + (if (it.cached > 0) " (${String.format(Locale.US, "%,d", it.cached)} from cache)" else ""), fontSize = 13.sp, color = pal.ink2, textAlign = TextAlign.End, modifier = Modifier.widthIn(max = 150.dp))
+                    }
+                }
             }
         }
         SectionLabel("Your list", Modifier.padding(top = 12.dp))
@@ -126,10 +146,7 @@ private fun LetterSheet(vm: AppViewModel, onClose: () -> Unit) {
     val p = pal
     ModalBottomSheet(onDismissRequest = onClose, containerColor = p.card, shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Cover letter", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).semantics { heading() })
-                TextButton(onClick = onClose) { Text("Close", color = p.ink) }
-            }
+            SheetTitle("Cover letter", onClose)
             Text("Sends only your kept list (${plural(kept, "item")}, ${bytes(size)}). Your name, insurer and policy number are filled in on this device.", fontSize = 14.sp, color = p.ink2)
             DarkPill(if (sending) "Writing…" else "Write letter", Modifier.fillMaxWidth(), Ic.Pen, enabled = !sending) {
                 sending = true; done = false; result = null; error = ""

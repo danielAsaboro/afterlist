@@ -45,6 +45,9 @@ struct Config: Equatable, Sendable {
             noListCap: num(Key.noListCap, base.noListCap, 0, 10_000_000))
     }
 
+    /// Gemini 3 and later take a thinking level; 2.x and older reject it. Same rule as the web's takesThinkingLevel.
+    static func takesThinkingLevel(_ model: String) -> Bool { model.firstMatch(of: /^gemini-[0-2][.\-]/) == nil }
+
     /// Remote Config's defaults map, as strings.
     var strings: [String: String] {
         [Key.cloudModel: cloudModel, Key.cloudScan: String(cloudScan), Key.identifyThinking: String(identifyThinking),

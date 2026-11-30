@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULTS, defaultStrings, readConfig } from './config';
+import { DEFAULTS, defaultStrings, readConfig, takesThinkingLevel } from './config';
 
 describe('readConfig', () => {
   it('keeps every default when nothing came down', () => {
@@ -19,5 +19,14 @@ describe('readConfig', () => {
   it('round-trips the defaults through Remote Config strings', () => {
     const s = defaultStrings();
     expect(readConfig((k) => s[k])).toEqual(DEFAULTS);
+  });
+});
+
+describe('takesThinkingLevel', () => {
+  it('Gemini 3 and later take a level; 2.x and older do not', () => {
+    expect(takesThinkingLevel('gemini-3.5-flash-lite')).toBe(true);
+    expect(takesThinkingLevel('gemini-3-flash-preview')).toBe(true);
+    expect(takesThinkingLevel('gemini-2.5-flash')).toBe(false);
+    expect(takesThinkingLevel('gemini-1.5-pro')).toBe(false);
   });
 });

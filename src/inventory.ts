@@ -19,6 +19,10 @@ export interface Photo {
   found: { kind: string; count: number; confirmed: boolean }[];
   /** Object boxes with embeddings, from the on-device detector. Never leave the device. */
   sightings?: Sighting[];
+  /** SHA-256 of the original file, computed on this device (src/intake.ts); a video's frames share it. */
+  hash?: string;
+  /** Which frame of a video this is, from 0. */
+  frame?: number;
 }
 
 /** Where one real object was seen: a box in a photo. */

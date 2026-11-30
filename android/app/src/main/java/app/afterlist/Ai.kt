@@ -8,6 +8,7 @@ import com.google.firebase.FirebaseOptions
 import com.google.firebase.ai.InferenceMode
 import com.google.firebase.ai.InferenceSource
 import com.google.firebase.ai.OnDeviceConfig
+import com.google.firebase.ai.OnDeviceModelOption
 import com.google.firebase.ai.OnDeviceModelStatus
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerateContentResponse
@@ -19,6 +20,7 @@ import com.google.firebase.ai.type.UrlRetrievalStatus
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.remoteconfig.remoteConfig
 import com.google.firebase.remoteconfig.remoteConfigSettings
@@ -98,10 +100,19 @@ object Ai {
 
     /** One model per settings it was built with; rebuilt only when Remote Config changes the model or thinking. */
     private val models = ConcurrentHashMap<String, GenerativeModel>()
-    private fun model(key: String, build: () -> GenerativeModel) = models.getOrPut("$key|${config.cloudModel}|${config.identifyThinking}", build)
+    private fun model(key: String, build: () -> GenerativeModel) = models.getOrPut("$key|${config.cloudModel}|${config.identifyThinking}|$fastModel", build)
 
     /** Hears where every model call ran, from the SDK's own inferenceSource (the "AI runs" count). */
     var onRan: (Source) -> Unit = {}
+
+    /**
+     * Opt-in from Settings: Gemini Nano 4 (AICore's PREVIEW_FAST model) instead of the stable model, for every on-device call.
+     * Off by default. Changing it rebuilds the on-device models; the status check then says whether this phone has it.
+     */
+    var fastModel by mutableStateOf(false)
+        private set
+    fun useFastModel(on: Boolean) { if (on != fastModel) { fastModel = on; scanModels.clear(); models.clear() } }
+    private fun onDevice(mode: InferenceMode) = OnDeviceConfig(mode = mode, modelOption = if (fastModel) OnDeviceModelOption.PREVIEW_FAST else OnDeviceModelOption.STABLE)
 
     private val scanSchema = Schema.obj(
         mapOf(
@@ -110,11 +121,12 @@ object Ai {
         )
     )
 
-    private val scanModel by lazy {
+    private val scanModels = ConcurrentHashMap<Boolean, GenerativeModel>()
+    private val scanModel get() = scanModels.getOrPut(fastModel) {
         ai.generativeModel(
             modelName = base.cloudModel,
             generationConfig = generationConfig { responseMimeType = "application/json"; responseSchema = scanSchema },
-            onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_ON_DEVICE),
+            onDeviceConfig = onDevice(InferenceMode.ONLY_ON_DEVICE),
         )
     }
 
@@ -123,16 +135,23 @@ object Ai {
     private fun checklistModel(kinds: List<String>) = ai.generativeModel(
         modelName = base.cloudModel,
         generationConfig = generationConfig { responseMimeType = "application/json"; responseSchema = countSchema(kinds) },
-        onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_ON_DEVICE),
+        onDeviceConfig = onDevice(InferenceMode.ONLY_ON_DEVICE),
     )
 
     suspend fun status(): OnDeviceModelStatus? = scanModel.onDeviceExtension?.checkStatus()
     fun download(): Flow<com.google.firebase.ai.DownloadStatus>? = scanModel.onDeviceExtension?.download()
     /** Loads the on-device model into memory so the first scan starts sooner. */
     suspend fun warmUp() { scanModel.onDeviceExtension?.warmUp() }
+    /** The on-device model AICore will run (e.g. a Gemini Nano version), as the SDK names it; null when it can't say. */
+    suspend fun modelName(): String? = runCatching { scanModel.onDeviceExtension?.getModelName() }.getOrNull()?.takeIf { it.isNotBlank() }
 
     /** Tokens the cloud billed for a reply, from its own usage metadata. */
     private fun tokensOf(r: GenerateContentResponse) = r.usageMetadata?.totalTokenCount ?: 0
+    /**
+     * Prompt tokens Gemini served from its implicit cache, as the reply reports them (0 when nothing was reused).
+     * Prompts put the fixed instructions first so a hit is possible; most are below the cache's minimum size, so this is usually 0.
+     */
+    private fun cachedOf(r: GenerateContentResponse) = r.usageMetadata?.cachedContentTokenCount ?: 0
     private fun appCheck(e: Exception) = Regex("app ?check", RegexOption.IGNORE_CASE).containsMatchIn(e.toString())
 
     const val SCAN_PROMPT = "This is a photo of a room in someone's home. List each kind of belonging you can clearly see, from the list. Only things a home insurance contents claim would include; not walls, windows, floors or built-in fixtures such as sinks, toilets, bathtubs or fitted cabinets. Do not guess at things you cannot see. Also say which room it is."
@@ -181,7 +200,7 @@ object Ai {
             check(cloudConfigured && config.cloudScan) { "Cloud scan is off on this build" }
             val bytes = image.jpeg.size + prompt.toByteArray().size
             val r = try {
-                cloudJson(schema).generateContent(content { inlineData(image.jpeg, "image/jpeg"); text(prompt) })
+                cloudJson(schema).generateContent(content { text(prompt); inlineData(image.jpeg, "image/jpeg") })
             } catch (e: Exception) {
                 if (!appCheck(e)) onSend(bytes, 0)
                 throw e
@@ -200,23 +219,50 @@ object Ai {
                 responseMimeType = "application/json"
                 responseSchema = Schema.obj(mapOf("room" to Schema.enumeration(ROOMS), "kind" to Schema.enumeration(KINDS + "other"), "name" to Schema.string(), "count" to Schema.integer()))
             },
-            onDeviceConfig = OnDeviceConfig(mode = if (cloudConfigured) InferenceMode.PREFER_ON_DEVICE else InferenceMode.ONLY_ON_DEVICE),
+            onDeviceConfig = onDevice(if (cloudConfigured) InferenceMode.PREFER_ON_DEVICE else InferenceMode.ONLY_ON_DEVICE),
         )
     }
 
-    data class Line(val room: String, val kind: String, val name: String, val count: Int, val source: Source, val tokens: Int)
+    /** [source] is where a model ran, or null when no model ran ("As typed": fixed rules on this phone, `Line.kt`). */
+    data class Line(val room: String, val kind: String, val name: String, val count: Int, val usd: Double?, val source: Source?, val tokens: Int, val bytesSent: Int = 0)
 
-    suspend fun parseLine(line: String): Line {
-        val r = lineModel().generateContent("The owner of a home that was lost is describing one belonging from memory. Turn it into fields. \"name\" is the item as the owner described it, short, with brand or model if they said one. Use room \"other\" if they did not say a room. Do not add anything they did not say.\n\nOwner: \"$line\"")
+    private const val LINE_PROMPT = "The owner of a home that was lost is describing one belonging from memory. Turn it into fields. \"name\" is the item as the owner described it, short, with brand or model if they said one. Use room \"other\" if they did not say a room. Do not add anything they did not say.\n\nOwner: "
+    private fun lineFrom(line: String, r: GenerateContentResponse, bytesSent: Int): Line {
         val o = JSONObject(r.text ?: "{}")
         return Line(
             room = o.optString("room").takeIf { it in ROOMS } ?: "other",
             kind = o.optString("kind", "other"),
             name = o.optString("name").ifBlank { line },
-            count = o.optInt("count", 1).coerceAtLeast(1),
+            count = o.optInt("count", 1).coerceIn(1, 50),
+            usd = parseLineOnDevice(line).usd, // the model has no price slot; a price the owner said is kept from the rules
             source = sourceOf(r.inferenceSource),
             tokens = if (r.inferenceSource == InferenceSource.IN_CLOUD) tokensOf(r) else 0,
+            bytesSent = bytesSent,
         )
+    }
+
+    /**
+     * The owner's line → fields, never a dead end. With an on-device model ([deviceReady]): the model, on this phone.
+     * Without one, or if it fails: fixed rules on this phone, no model. Nothing is sent either way.
+     */
+    suspend fun parseLine(line: String, deviceReady: Boolean): Line {
+        if (deviceReady) runCatching {
+            val r = lineModel().generateContent(LINE_PROMPT + "\"$line\"")
+            return lineFrom(line, r, if (r.inferenceSource == InferenceSource.IN_CLOUD) line.toByteArray().size else 0)
+        }
+        val f = parseLineOnDevice(line)
+        return Line(f.room, f.kind, f.name, f.count, f.usd, null, 0)
+    }
+
+    private val cloudLineSchema = Schema.obj(mapOf("room" to Schema.enumeration(ROOMS), "kind" to Schema.enumeration(KINDS + "other"), "name" to Schema.string(), "count" to Schema.integer()))
+    /** Only on the owner's tap, after they have seen the exact words. [onSend] hears the bytes once they have gone out. */
+    suspend fun tidyLineInCloud(line: String, onSend: (Int, Int, Int) -> Unit): Line {
+        check(cloudConfigured) { "Cloud is not configured on this build" }
+        val prompt = LINE_PROMPT + "\"$line\""
+        val bytes = prompt.toByteArray().size
+        val r = try { cloudJson(cloudLineSchema).generateContent(prompt) } catch (e: Exception) { if (!appCheck(e)) onSend(bytes, 0, 0); throw e }
+        onSend(bytes, tokensOf(r), cachedOf(r))
+        return lineFrom(line, r, 0)
     }
 
     /** With thinking on, Gemini also returns a short summary of how it searched and compared ("How it matched"). */
@@ -230,10 +276,26 @@ object Ai {
     }
 
     /**
+     * Price lookups are simple and run in batches, so they think at the LOW level: less quota and a faster reply. No thought
+     * summary ("How it matched" is only on identify and search shops). Older models that reject a level get none.
+     */
+    private fun priceModel() = model("price") {
+        ai.generativeModel(
+            modelName = config.cloudModel,
+            generationConfig = generationConfig { temperature = 0.2f; if (takesThinkingLevel(config.cloudModel)) thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW } },
+            tools = listOf(Tool.googleSearch(), Tool.urlContext()),
+            onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_IN_CLOUD),
+        )
+    }
+
+    /** Google's Search suggestion markup, which must be shown with grounded results (rendered isolated, see SearchSuggestion). */
+    private fun searchHtml(r: GenerateContentResponse) = r.candidates.firstOrNull()?.groundingMetadata?.searchEntryPoint?.renderedContent?.takeIf { it.isNotBlank() }
+
+    /**
      * [source] is where the call really ran, from the response's inferenceSource (null when the response didn't say).
      * [read] holds the shop pages URL context actually retrieved. [thinking] is the model's own thought summary, plain text.
      */
-    class Identified(val candidates: List<Candidate>, val sources: List<Link>, val bytesSent: Int, val source: Source?, val read: List<String>, val thinking: String? = null)
+    class Identified(val candidates: List<Candidate>, val sources: List<Link>, val bytesSent: Int, val source: Source?, val read: List<String>, val thinking: String? = null, val searchHtml: String? = null)
 
     /** Candidates plus the proof: search sources and the shop pages URL context read. */
     private fun grounded(r: GenerateContentResponse, bytes: Int): Identified {
@@ -242,51 +304,57 @@ object Ai {
         val c0 = r.candidates.firstOrNull()
         val links = c0?.groundingMetadata?.groundingChunks.orEmpty().mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
         val read = c0?.urlContextMetadata?.urlMetadata.orEmpty().mapNotNull { u -> u.retrievedUrl?.takeIf { u.urlRetrievalStatus == UrlRetrievalStatus.SUCCESS } }
-        return Identified(candidates, links, bytes, reported(r.inferenceSource), read, r.thoughtSummary?.trim()?.ifEmpty { null })
+        return Identified(candidates, links, bytes, reported(r.inferenceSource), read, r.thoughtSummary?.trim()?.ifEmpty { null }, searchHtml(r))
     }
 
-    fun identifyPrompt(kind: String, label: String?, printed: String) = """This cropped photo shows one household item (${label ?: kind}) that was lost in a fire, flood or burglary. The owner must list it on a home insurance contents claim.
-${if (printed.isNotEmpty()) "Text printed on the item: \"$printed\". Treat it as the strongest evidence.\n" else ""}Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match.
+    /** Fixed instructions first, the item last, so identify calls share their opening text (see cachedOf). Same as the web's IDENTIFY_PROMPT. */
+    fun identifyPrompt(kind: String, label: String?, printed: String) = """The owner of a home lost in a fire, flood or burglary must list one household item on a home insurance contents claim. The photo is a crop of that item.
+Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match. If text printed on the item is given below, treat it as the strongest evidence.
 Reply with only this JSON, no prose:
 {"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
-Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words. If you cannot find the exact product, give the closest comparable new products."""
+Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words. If you cannot find the exact product, give the closest comparable new products.
+
+Item: ${label ?: kind}""" + (if (printed.isNotEmpty()) "\nText printed on the item: \"$printed\"" else "")
 
     /** Only the owner-approved crop and the text read from it on this phone are sent. */
     /** [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal). */
-    suspend fun identify(crop: Bitmap, kind: String, label: String?, printed: String, onSend: (Int, Int) -> Unit): Identified {
+    suspend fun identify(crop: Bitmap, kind: String, label: String?, printed: String, onSend: (Int, Int, Int) -> Unit): Identified {
         check(cloudConfigured) { "Cloud is not configured on this build" }
         val bytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 85, it) }.size() + printed.toByteArray().size
         val r = try {
             identifyModel().generateContent(content {
-                image(crop)
                 text(identifyPrompt(kind, label, printed))
+                image(crop)
             })
         } catch (e: Exception) {
-            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, 0)
+            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, 0, 0)
             throw e
         }
-        onSend(bytes, tokensOf(r))
+        onSend(bytes, tokensOf(r), cachedOf(r))
         return grounded(r, bytes)
     }
 
-    fun shopPrompt(words: String) = """The owner of a home lost in a fire, flood or burglary must list one belonging on a home insurance contents claim. In their own words it was: "$words".
+    /** Fixed instructions first, the owner's words last (see cachedOf). Same as the web's SHOP_PROMPT. */
+    fun shopPrompt(words: String) = """The owner of a home lost in a fire, flood or burglary must list one belonging on a home insurance contents claim. Their own words for it are at the end.
 Find that product, or if it is not specific enough, the closest comparable new products. Search shops and the maker's catalogue.
 Reply with only this JSON, no prose:
 {"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
-Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words."""
+Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words.
+
+In their own words: "$words""""
 
     /** Search shops by the owner's own words: ONLY_IN_CLOUD with Google Search. Only these words leave; no photo, no list. */
     /** [onSend] hears the bytes once the words have gone out: on a reply, or on a failure after sending (not an App Check refusal). */
-    suspend fun searchShops(words: String, onSend: (Int, Int) -> Unit): Identified {
+    suspend fun searchShops(words: String, onSend: (Int, Int, Int) -> Unit): Identified {
         check(cloudConfigured) { "Cloud is not configured on this build" }
         val bytes = words.toByteArray(Charsets.UTF_8).size
         val r = try {
             identifyModel().generateContent(shopPrompt(words))
         } catch (e: Exception) {
-            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, 0)
+            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, 0, 0)
             throw e
         }
-        onSend(bytes, tokensOf(r))
+        onSend(bytes, tokensOf(r), cachedOf(r))
         return grounded(r, bytes)
     }
 
@@ -295,7 +363,7 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
         ai.generativeModel(
             modelName = config.cloudModel,
             generationConfig = generationConfig { temperature = 0.3f },
-            onDeviceConfig = OnDeviceConfig(mode = if (cloudConfigured) InferenceMode.PREFER_IN_CLOUD else InferenceMode.ONLY_ON_DEVICE),
+            onDeviceConfig = onDevice(if (cloudConfigured) InferenceMode.PREFER_IN_CLOUD else InferenceMode.ONLY_ON_DEVICE),
         )
     }
 
@@ -305,44 +373,45 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
      * Streams the letter into [onText]. Where it ran comes from the responses. [onSend] hears the prompt's bytes and the
      * tokens only when it ran in the cloud: on a finished reply, or on a failure after a chunk had come back from the cloud.
      */
-    suspend fun writeLetter(prompt: String, onText: (String) -> Unit, onSend: (Int, Int) -> Unit): Letter {
+    suspend fun writeLetter(prompt: String, onText: (String) -> Unit, onSend: (Int, Int, Int) -> Unit): Letter {
         val bytes = prompt.toByteArray(Charsets.UTF_8).size
         val text = StringBuilder()
         var where: InferenceSource? = null
         var tokens = 0
+        var cached = 0
         try {
             letterModel().generateContentStream(prompt).collect { c ->
                 c.inferenceSource?.let { where = it }
-                c.usageMetadata?.let { tokens = it.totalTokenCount }
+                c.usageMetadata?.let { tokens = it.totalTokenCount; cached = it.cachedContentTokenCount }
                 c.text?.let { text.append(it); onText(text.toString()) }
             }
         } catch (e: Exception) {
-            if (where == InferenceSource.IN_CLOUD && e !is kotlinx.coroutines.CancellationException) onSend(bytes, tokens)
+            if (where == InferenceSource.IN_CLOUD && e !is kotlinx.coroutines.CancellationException) onSend(bytes, tokens, cached)
             throw e
         }
         val source = sourceOf(where)
-        if (source == Source.IN_CLOUD) onSend(bytes, tokens)
+        if (source == Source.IN_CLOUD) onSend(bytes, tokens, cached)
         return Letter(text.toString(), source, if (source == Source.IN_CLOUD) bytes else 0, if (source == Source.IN_CLOUD) tokens else 0)
     }
 
     /** One reply for a room batch: a candidate per item (null where nothing was found), and where the call really ran. */
-    class Suggestions(val perItem: List<Candidate?>, val sources: List<Link>, val bytesSent: Int, val source: Source? = null, val tokens: Int = 0)
+    class Suggestions(val perItem: List<Candidate?>, val sources: List<Link>, val bytesSent: Int, val source: Source? = null, val tokens: Int = 0, val searchHtml: String? = null)
 
     /** Suggest prices for kept items: ONLY_IN_CLOUD with Google Search. Only each item's name and room leave (batchWords), shown first; no photo. */
     /** [onSend] hears the bytes once the words have gone out: on a reply, or on a failure after sending (not an App Check refusal). */
-    suspend fun suggestPrices(batch: PriceBatch, onSend: (Int, Int) -> Unit): Suggestions {
+    suspend fun suggestPrices(batch: PriceBatch, onSend: (Int, Int, Int) -> Unit): Suggestions {
         check(cloudConfigured) { "Cloud is not configured on this build" }
         val bytes = batchWords(batch).toByteArray(Charsets.UTF_8).size
         val r = try {
-            identifyModel().generateContent(pricePrompt(batch.items.map(::priceWords)))
+            priceModel().generateContent(pricePrompt(batch.items.map(::priceWords)))
         } catch (e: Exception) {
-            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, 0)
+            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, 0, 0)
             throw e
         }
-        onSend(bytes, tokensOf(r))
+        onSend(bytes, tokensOf(r), cachedOf(r))
         val links = r.candidates.firstOrNull()?.groundingMetadata?.groundingChunks.orEmpty()
             .mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
-        return Suggestions(parseSuggestions(r.text ?: "", batch.items.size), links, bytes, reported(r.inferenceSource), tokensOf(r))
+        return Suggestions(parseSuggestions(r.text ?: "", batch.items.size), links, bytes, reported(r.inferenceSource), tokensOf(r), searchHtml(r))
     }
 
     /** Printed text on the item (brand, model, a label), read with ML Kit on this phone. "" when none. */

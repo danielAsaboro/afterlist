@@ -20,7 +20,8 @@ enum Handoff {
     // MARK: what goes out (only the fields the web reads; nil fields are left out)
 
     struct FoundOut: Encodable { var kind: String; var count: Int; var confirmed = true }
-    struct PhotoOut: Encodable { var id, name, room, device, status: String; var ms: Int?; var source: String?; var error: String?; var found: [FoundOut] }
+    /// `hash` and `frame` (the original file's SHA-256, as on the web) are optional: older apps leave them out and ignore them.
+    struct PhotoOut: Encodable { var id, name, room, device, status: String; var ms: Int?; var source: String?; var error: String?; var found: [FoundOut]; var hash: String?; var frame: Int? }
     struct ItemOut: Encodable {
         var key: String; var room: String; var kind: String; var label: String?; var count: Int
         var photoIds: [String]; var devices: [String]; var confirmed = true; var decision: String
@@ -34,7 +35,7 @@ enum Handoff {
         let ps: [(photo: PhotoOut, jpeg: Data)] = photos.compactMap { p in
             guard let data = jpeg(p.id) else { return nil }
             return (PhotoOut(id: wire(p.id, me), name: p.name, room: p.room.rawValue, device: dev(p.device), status: (p.status == .scanning ? Photo.Status.waiting : p.status).rawValue,
-                             ms: p.ms, source: p.source?.rawValue, error: p.error, found: p.found.map { FoundOut(kind: $0.kind, count: $0.count) }), data)
+                             ms: p.ms, source: p.source?.rawValue, error: p.error, found: p.found.map { FoundOut(kind: $0.kind, count: $0.count) }, hash: p.hash, frame: p.frame), data)
         }
         let list = ListOut(device: me, items: items.filter { $0.decision != .reject }.map { i in
             ItemOut(key: i.key, room: i.room.rawValue, kind: i.kind, label: i.label, count: i.count, photoIds: i.photoIds.map { wire($0, me) },
@@ -46,7 +47,7 @@ enum Handoff {
     // MARK: what comes in (lenient: the web leaves out fields it doesn't need)
 
     struct FoundIn: Decodable { var kind: String; var count: Double? }
-    struct PhotoIn: Decodable { var id: String; var name: String?; var room: String?; var device: String?; var status: String?; var ms: Double?; var source: String?; var error: String?; var found: [FoundIn]? }
+    struct PhotoIn: Decodable { var id: String; var name: String?; var room: String?; var device: String?; var status: String?; var ms: Double?; var source: String?; var error: String?; var found: [FoundIn]?; var hash: String?; var frame: Int? }
     struct ItemIn: Decodable {
         var key: String; var room: String?; var kind: String; var label: String?; var count: Double?
         var photoIds: [String]?; var devices: [String]?; var decision: String?; var price: Price?; var manualUsd: Double?; var origin: String?
@@ -66,14 +67,17 @@ enum Handoff {
     /// Takes in what another device sent. Our own photos coming back are skipped; their ids become ours again.
     static func incoming(_ b: Bundle, photos: [Photo], shared: [Item], here: String, me: String) -> (photos: [Photo], jpegs: [(String, Data)], shared: [Item], added: Int) {
         func dev(_ d: String) -> String { d == me ? here : d }
-        let fresh = b.photos.filter { !$0.photo.id.hasPrefix("\(me):") }
+        // Recognised by content too: the same file (by hash, and frame for a video) already here under another id is skipped.
+        let have = Dictionary(photos.compactMap { p in p.hash.map { ("\($0)@\(p.frame.map(String.init) ?? "")", p.id) } }, uniquingKeysWith: { a, _ in a })
+        func dupe(_ p: PhotoIn) -> Bool { guard let h = p.hash, let at = have["\(h)@\(p.frame.map(String.init) ?? "")"] else { return false }; return at != p.id }
+        let fresh = b.photos.filter { !$0.photo.id.hasPrefix("\(me):") && !dupe($0.photo) }
         let ids = Set(fresh.map(\.photo.id))
         let newPhotos: [Photo] = fresh.map { x in
             let p = x.photo
             let status = Photo.Status(rawValue: p.status ?? "") ?? .waiting
             return Photo(id: p.id, name: p.name ?? p.id, room: Room(rawValue: p.room ?? "") ?? .other, roomSetByUser: false, device: p.device ?? b.list.device,
                          status: status == .scanning ? .waiting : status, ms: p.ms.map { Int($0) }, source: p.source.flatMap(Source.init(rawValue:)), error: p.error,
-                         found: (p.found ?? []).map { Found(kind: $0.kind, count: Int($0.count ?? 1)) }, sightings: nil)
+                         found: (p.found ?? []).map { Found(kind: $0.kind, count: Int($0.count ?? 1)) }, sightings: nil, hash: p.hash, frame: p.frame)
         }
         let items: [Item] = b.list.items.map { i in
             Item(key: i.key, room: Room(rawValue: i.room ?? "") ?? .other, kind: i.kind, label: i.label, count: Int(i.count ?? 1),

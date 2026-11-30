@@ -30,4 +30,11 @@ class ConfigTest {
         assertEquals(350_000.0, policy(listOf(kept), 1_000_000.0, true).advance, 0.0)
         assertEquals(40_000.0, policy(listOf(kept), 100_000.0, true, NoList(0.5, 40_000.0)).advance, 0.0)
     }
+
+    @Test fun gemini3AndLaterTakeAThinkingLevel() {
+        assert(takesThinkingLevel("gemini-3.5-flash-lite"))
+        assert(takesThinkingLevel("gemini-3-flash-preview"))
+        assert(!takesThinkingLevel("gemini-2.5-flash"))
+        assert(!takesThinkingLevel("gemini-1.5-pro"))
+    }
 }

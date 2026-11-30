@@ -3,11 +3,18 @@ import FoundationModels
 import CoreGraphics
 import UIKit
 import Vision
+import FirebaseAILogic
 
 @Generable
 struct Scan {
     var room: Room
     @Guide(.maximumCount(25)) var kinds: [Kind]
+}
+
+@Generable
+struct LabelFields {
+    @Guide(description: "The brand name exactly as written in the text, or empty") var make: String
+    @Guide(description: "The model name or model number exactly as written in the text, or empty") var model: String
 }
 
 @Generable
@@ -24,7 +31,8 @@ enum Scanner {
     static let scanPrompt = "This is a photo of a room in someone's home. List each kind of belonging you can clearly see, from the list. Only things a home insurance contents claim would include; not walls, windows, floors or built-in fixtures such as sinks, toilets, bathtubs or fitted cabinets. Do not guess at things you cannot see. Also say which room it is."
     static let countPrompt = "For each kind of thing, how many can you clearly see in this photo? Use 0 if it is not clearly visible."
 
-    static var availability: SystemLanguageModel.Availability { SystemLanguageModel.default.availability }
+    /// Through Firebase AI Logic's wrapper of Apple's model, so the app reads one availability for the scan and the label step.
+    static var availability: FirebaseAI.SystemLanguageModel.Availability { FirebaseAI.SystemLanguageModel.default.availability }
 
     /// Two passes, as on the web (see `twoPass` in CloudScan.swift): list kinds from the closed vocabulary (fast),
     /// then count each listed kind; 0 drops kinds listed only because they were in the vocabulary.

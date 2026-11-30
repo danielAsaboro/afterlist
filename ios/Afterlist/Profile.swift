@@ -9,6 +9,7 @@ struct ProfileView: View {
         @Bindable var model = model
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                Label(Terms.keptOnDevice, systemImage: "iphone").font(.subheadline).foregroundStyle(Pal.ink2)
                 PolicyCard()
                 SectionLabel(text: "Household").padding(.top, 12)
                 VStack(spacing: 12) {
@@ -19,22 +20,32 @@ struct ProfileView: View {
                 .padding(16).card()
                 SectionLabel(text: "Policy").padding(.top, 12)
                 VStack(alignment: .leading, spacing: 12) {
-                    Field(label: "Contents limit (USD)", text: $limitText, numeric: true)
-                    Toggle("California total loss", isOn: $model.californiaTotalLoss).tint(Pal.ink).frame(minHeight: 44)
+                    HStack(alignment: .bottom, spacing: 8) { Field(label: "\(Terms.contentsLimit) ($)", text: $limitText, numeric: true); InfoButton(key: .limit).foregroundStyle(Pal.ink2).padding(.bottom, 12) }
+                    // The ⓘ sits beside the switch, not in its label, so VoiceOver reaches it as its own button.
+                    HStack(spacing: 6) {
+                        Text("California total loss").accessibilityHidden(true)
+                        InfoButton(key: .california).foregroundStyle(Pal.ink2)
+                        Spacer()
+                        Toggle("California total loss", isOn: $model.californiaTotalLoss).labelsHidden().tint(Pal.ink)
+                    }
+                    .frame(minHeight: 44)
                     if model.californiaTotalLoss {
                         HStack { Text("Paid without a list").foregroundStyle(Pal.ink2); Spacer(); Text(usd(model.policyResult.advance)).fontWeight(.semibold) }
                     }
                 }
                 .padding(16).card()
-                Label("Kept on this iPhone only", systemImage: "iphone").font(.footnote).foregroundStyle(Pal.ink2).padding(.horizontal, 4)
             }
             .padding(20)
         }
         .background(Pal.page)
         .navigationTitle("Profile")
         .scrollDismissesKeyboard(.interactively)
-        .onAppear { limitText = String(Int(model.limit)) }
-        .onChange(of: limitText) { _, v in model.limit = Double(v.filter(\.isNumber)) ?? 0; model.save() }
+        .onAppear { limitText = groupDigits(String(Int(model.limit))) }
+        .onChange(of: limitText) { _, v in
+            let g = groupDigits(v)
+            if g != v { limitText = g; return }
+            model.limit = Double(v.filter(\.isNumber)) ?? 0; model.save()
+        }
         .onChange(of: model.household) { model.save() }
         .onChange(of: model.insurer) { model.save() }
         .onChange(of: model.policyNumber) { model.save() }
@@ -55,7 +66,7 @@ private struct PolicyCard: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("Limit").font(.footnote).opacity(0.85)
+                    Text(Terms.contentsLimit).font(.footnote).opacity(0.85)
                     Text(usd(model.limit)).font(.headline)
                 }
             }

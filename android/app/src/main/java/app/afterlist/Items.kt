@@ -1,5 +1,8 @@
 package app.afterlist
 
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
 import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -9,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,27 +55,38 @@ fun ItemsScreen(vm: AppViewModel, room: String?, back: () -> Unit, onAddLine: ()
     val its = remember(vm.query, inRoom) { if (searching) searchItems(vm.query, inRoom).map { it.item } else inRoom }
     val pending = its.filter { it.decision == "pending" }
     LazyColumn(Modifier.fillMaxSize().statusBarsPadding(), contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { Header(room?.let(::cap) ?: "All items", back) { RoundIconButton(Ic.Pen, "Add from memory", onAddLine) } }
-        item(key = "search") {
+        val summary = if (inRoom.isEmpty()) null else listSummary(inRoom.size, inRoom.count { it.decision == "pending" }, inRoom.filter { it.decision == "keep" }.sumOf { it.lineTotal })
+        item { Header(room?.let(::cap) ?: "All items", back, summary) { RoundIconButton(Ic.Pen, "Add from memory", onAddLine) } }
+        // A room's own photos under its title: the proof behind its items.
+        val roomPhotos = if (room == null) emptyList() else vm.photos.filter { it.room == room }
+        if (roomPhotos.isNotEmpty()) item(key = "strip") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                GroupLabel("Photos", plural(roomPhotos.size, "photo"))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(roomPhotos, key = { it.id }) { ph ->
+                        val bmp = rememberPhoto(vm, ph.id)
+                        val m = Modifier.size(88.dp).clip(RoundedCornerShape(14.dp)).background(pal.soft)
+                        bmp?.let { b -> Image(b.asImageBitmap(), "Photo: ${ph.found.joinToString(", ") { f -> f.kind }.ifBlank { ph.name }}", m, contentScale = ContentScale.Crop) } ?: Box(m)
+                    }
+                }
+            }
+        }
+        if (inRoom.isNotEmpty()) item(key = "search") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SearchField(vm)
                 MatchCount(vm.query, its.size, Modifier.padding(start = 8.dp))
             }
         }
         item {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-                Text("${plural(its.size, "item")} · ${its.count { it.decision == "keep" }} kept", fontSize = 14.sp, color = pal.ink2, modifier = Modifier.weight(1f))
+            val unpriced = if (Ai.cloudConfigured) its.count(::needsPrice) else 0
+            if (pending.isNotEmpty() || unpriced > 0) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (pending.isNotEmpty()) TogglePill("Keep all", false) { pending.forEach { i -> vm.update(i.key) { it.copy(decision = "keep") } } }
-                val unpriced = if (Ai.cloudConfigured) its.count(::needsPrice) else 0
-                if (unpriced > 0) { Spacer(Modifier.width(8.dp)); TogglePill("Suggest prices ($unpriced)", false) { suggesting = priceBatches(its) } }
+                if (unpriced > 0) TogglePill("Suggest prices ($unpriced)", false) { suggesting = priceBatches(its) }
             }
         }
         if (inRoom.isEmpty()) item {
-            Soft(Modifier.fillMaxWidth(), radius = 28.dp) {
-                Column(Modifier.padding(24.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Text("Nothing listed yet", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                    DarkPill("Add from memory", Modifier.fillMaxWidth(), Ic.Pen, onClick = onAddLine)
-                }
+            EmptyState(Ic.List, room?.let { "Nothing in the $it yet" } ?: "Nothing listed yet", "Add photos of the room, or type what was in it.") {
+                DarkPill("Add from memory", Modifier.fillMaxWidth(), Ic.Pen, onClick = onAddLine)
             }
         }
         if (searching) {
@@ -80,7 +95,7 @@ fun ItemsScreen(vm: AppViewModel, room: String?, back: () -> Unit, onAddLine: ()
         } else for (r in room?.let { listOf(it) } ?: ROOMS) {
             val group = its.filter { it.room == r }
             if (group.isEmpty()) continue
-            if (room == null) item(key = "h-$r") { Text(cap(r), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = pal.ink2, modifier = Modifier.padding(top = 8.dp)) }
+            if (room == null) item(key = "h-$r") { GroupLabel(cap(r), listSummary(group.size, group.count { it.decision == "pending" }, group.filter { it.decision == "keep" }.sumOf { it.lineTotal })) }
             items(group, key = { it.key }) { ItemRow(it, vm) { pricing = it } }
         }
         if (searching) item(key = "shops") { ShopsButton(vm.query) { shopping = it } }
@@ -99,12 +114,7 @@ fun PricesSheet(vm: AppViewModel, batches: List<PriceBatch>, onClose: () -> Unit
     var done by remember { mutableStateOf(false) }
     val n = batches.sumOf { it.items.size }
     val size = batches.sumOf { batchWords(it).toByteArray().size }
-    AlertDialog(
-        onDismissRequest = { if (!sending) onClose() },
-        containerColor = pal.card,
-        title = { Text("Suggest prices from the web") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    AppSheet("Suggest prices", onClose, closeText = if (done) "Done" else "Close", closeEnabled = !sending) {
                 Text("Only these words leave your phone, to Google Search (Firebase AI Logic, Gemini). No photos.", fontSize = 14.sp)
                 Column(Modifier.fillMaxWidth().background(pal.soft, RoundedCornerShape(16.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     batches.forEachIndexed { k, b ->
@@ -112,7 +122,7 @@ fun PricesSheet(vm: AppViewModel, batches: List<PriceBatch>, onClose: () -> Unit
                         b.items.forEach { Text("“${priceWords(it)}”", fontWeight = FontWeight.Bold) }
                     }
                 }
-                Text("${plural(n, "item")} · ${plural(batches.size, "request")} (one per room) · $size bytes", fontSize = 13.sp, color = pal.ink2)
+                Text("${plural(n, "item")} · ${plural(batches.size, "request")} (one per room) · ${bytes(size)}", fontSize = 13.sp, color = pal.ink2)
                 if (!done) DarkPill(if (sending) "Asking the web…" else "Suggest prices", Modifier.fillMaxWidth(), enabled = !sending) {
                     sending = true; status = "Asking the web for prices…"
                     scope.launch {
@@ -121,11 +131,8 @@ fun PricesSheet(vm: AppViewModel, batches: List<PriceBatch>, onClose: () -> Unit
                         sending = false; done = true
                     }
                 }
-                if (status.isNotEmpty()) Text(status, fontWeight = FontWeight.Bold)
-            }
-        },
-        confirmButton = { TextButton(onClick = onClose, enabled = !sending) { Text(if (done) "Done" else "Close") } },
-    )
+                if (status.isNotEmpty()) Text(status, fontWeight = FontWeight.Bold, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    }
 }
 
 /** Under a kept item with no price: the words and an ask, a wait, a suggestion to accept, edit or skip, or a retry. */
@@ -142,6 +149,7 @@ fun SuggestStrip(it: Item, vm: AppViewModel) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     SourceTag(s.source)
                     Text("Suggestion", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.ink2, modifier = Modifier.border(1.dp, pal.rule, RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 2.dp))
+                    InfoButton(HelpKey.SUGGESTION)
                     val name = listOf(s.make, s.model).filter(String::isNotBlank).joinToString(" ").ifBlank { it.name }
                     if (s.url.isNotEmpty()) Text(name, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline, modifier = Modifier.weight(1f).clickable { uri.openUri(s.url) })
                     else Text(name, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
@@ -153,6 +161,7 @@ fun SuggestStrip(it: Item, vm: AppViewModel) {
                     TogglePill("Edit", false) { vm.editSuggestion(it.key) }
                     TogglePill("Skip", false) { vm.skipSuggestion(it.key) }
                 }
+                SearchSuggestion(vm.suggestHtml[it.key])
             }
             else -> {
                 it.suggestError?.let { e -> Text("No price yet: $e", fontSize = 13.sp, color = MaterialTheme.colorScheme.error) }
@@ -169,7 +178,8 @@ fun ItemRow(it: Item, vm: AppViewModel, showRoom: Boolean = false, onPrice: () -
     var manual by remember(it.key, it.manualUsd) { mutableStateOf(it.manualUsd?.toLong()?.toString() ?: "") }
     Soft(Modifier.fillMaxWidth().alpha(if (it.decision == "reject") 0.55f else 1f)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ItemThumb(it, vm)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(if (it.count > 1) "${cap(it.name)} ×${it.count}" else cap(it.name), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                     Text((if (showRoom) "${cap(it.room)} · " else "") + (if (it.origin == "spoken") "From memory" else plural(it.photoIds.size, "photo") + if (it.devices.size > 1) " · ${it.devices.size} devices" else ""), fontSize = 13.sp, color = pal.ink2)
@@ -181,19 +191,19 @@ fun ItemRow(it: Item, vm: AppViewModel, showRoom: Boolean = false, onPrice: () -
                 TogglePill("Not ours", it.decision == "reject") { vm.update(it.key) { i -> i.copy(decision = if (i.decision == "reject") "pending" else "reject") } }
             }
             if (it.decision == "keep") Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Field(manual, { v -> manual = v.filter(Char::isDigit); vm.update(it.key) { i -> i.copy(manualUsd = manual.toDoubleOrNull()) } }, modifier = Modifier.width(120.dp), placeholder = "$", number = true, prefix = "$")
+                Field(groupDigits(manual), { v -> manual = v.filter(Char::isDigit); vm.update(it.key) { i -> i.copy(manualUsd = manual.toDoubleOrNull()) } }, modifier = Modifier.width(140.dp), placeholder = it.price?.let { p -> groupDigits(p.usd.toLong().toString()) } ?: "0", number = true, prefix = "$")
                 if (it.photoIds.isNotEmpty() && Ai.cloudConfigured) TextButton(onClick = onPrice) { Text(if (it.price == null) "Find model" else "Change", fontWeight = FontWeight.SemiBold) }
             }
             SuggestStrip(it, vm)
             it.price?.let { p ->
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     SourceTag(p.source)
-                    p.match?.let { m -> MatchTag(m) }
+                    p.match?.let { m -> MatchTag(m); InfoButton(HelpKey.MATCH) }
                     val name = listOf(p.make, p.model).filter(String::isNotBlank).joinToString(" ").ifBlank { it.name }
                     val href = p.url ?: p.sources.firstOrNull()?.uri
                     if (href != null) TextButton(onClick = { uri.openUri(href) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text(name, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     else Text(name, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(usd(p.usd), fontSize = 12.sp, color = pal.ink2)
+                    if (it.manualUsd != null) Text(usd(p.usd), fontSize = 12.sp, color = pal.ink2)
                 }
             }
             if (it.objects.size > 1 || it.unsure.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -217,6 +227,17 @@ fun ItemRow(it: Item, vm: AppViewModel, showRoom: Boolean = false, onPrice: () -
             }
         }
     }
+}
+
+/** The item's own picture: where it was seen (a crop), else its first photo, else a pen for an item from memory. */
+@Composable
+fun ItemThumb(it: Item, vm: AppViewModel) {
+    val seen = it.objects.firstOrNull()?.firstOrNull()
+    if (seen != null) return SeenThumb(seen, vm, "")
+    val m = Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)).background(pal.soft)
+    val bmp = rememberPhoto(vm, it.photoIds.firstOrNull())
+    if (bmp != null) Image(bmp.asImageBitmap(), null, m, contentScale = ContentScale.Crop)
+    else Box(m, contentAlignment = Alignment.Center) { Icon(if (it.origin == "spoken") Ic.Pen else Ic.List, null, tint = pal.ink2, modifier = Modifier.size(22.dp)) }
 }
 
 /** A crop of where something was seen, cut on the phone. */
@@ -265,12 +286,7 @@ fun PriceDialog(item: Item, vm: AppViewModel, onClose: () -> Unit) {
     }
     // Read printed text on this phone each time the crop settles, so the owner sees it before anything is sent.
     LaunchedEffect(settled) { printed = ""; crop(settled)?.let { printed = Ai.readLabel(it) } }
-    AlertDialog(
-        onDismissRequest = onClose,
-        containerColor = pal.card,
-        title = { Text(cap(item.name), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    AppSheet(cap(item.name), onClose, dragToClose = false) {
                 Box(Modifier.fillMaxWidth().aspectRatio(bmp.width.toFloat() / bmp.height).clip(RoundedCornerShape(16.dp)).onSizeChanged { size = it }
                     .pointerInput(Unit) {
                         var start = Offset.Zero
@@ -293,7 +309,7 @@ fun PriceDialog(item: Item, vm: AppViewModel, onClose: () -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
                     crop()?.let { c -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Image(c.asImageBitmap(), null, Modifier.size(96.dp).clip(RoundedCornerShape(12.dp)))
-                        Text("Only this leaves your phone", fontSize = 11.sp, color = CloudBlue, fontWeight = FontWeight.Bold)
+                        Text("Only this leaves your phone", fontSize = 12.sp, color = pal.ink2, fontWeight = FontWeight.Bold)
                     } }
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (printed.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -330,10 +346,8 @@ fun PriceDialog(item: Item, vm: AppViewModel, onClose: () -> Unit) {
                             }
                         }
                     }
+                    SearchSuggestion(r.searchHtml)
+                    SoftPill("None of these", Modifier.fillMaxWidth(), onClick = onClose)
                 }
-            }
-        },
-        confirmButton = { if (result != null) TextButton(onClick = onClose) { Text("None of these") } },
-        dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
-    )
+    }
 }

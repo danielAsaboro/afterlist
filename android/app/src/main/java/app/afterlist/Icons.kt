@@ -32,5 +32,6 @@ object Ic {
     val Check by lazy { line("check", "M5 12.5l4.5 4.5L19 7.5") }
     val Search by lazy { line("search", "M10.5 17a6.5 6.5 0 1 0 0-13a6.5 6.5 0 1 0 0 13z", "M15.5 15.5L20 20") }
     val Mic by lazy { line("mic", "M12 3.5a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0v-5a3 3 0 0 0-3-3z", "M5.5 11a6.5 6.5 0 0 0 13 0", "M12 17.5v3") }
+    val Info by lazy { line("info", "M12 20.5a8.5 8.5 0 1 0 0-17a8.5 8.5 0 1 0 0 17z", "M12 11v5.5", "M12 7.75h0.01") }
     val Tag by lazy { line("tag", "M3.5 12.5V4.5a1 1 0 0 1 1-1h8l8 8-9 9z", "M8 8h0.01") }
 }

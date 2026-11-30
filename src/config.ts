@@ -34,6 +34,12 @@ export function readConfig(raw: (key: string) => string | undefined, base: Confi
   };
 }
 
+/**
+ * Gemini 3 and later take a thinking level; Gemini 2.x and older reject it (they take a token budget instead).
+ * A Remote Config switch to an older model must not break price suggestions, so the level is set only where it is accepted.
+ */
+export const takesThinkingLevel = (model: string) => !/^gemini-[0-2](\.|-)/.test(model);
+
 /** Remote Config's defaults map, as strings. */
 export const defaultStrings = (c: Config = DEFAULTS): Record<string, string> =>
   Object.fromEntries((Object.keys(KEYS) as (keyof Config)[]).map((k) => [KEYS[k], String(c[k])]));

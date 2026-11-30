@@ -30,12 +30,18 @@ export function priceBatches(items: Item[], max = PER_CALL): PriceBatch[] {
 /** The exact words that leave the device for one batch, one line per item. Their UTF-8 size is what the ledger counts. */
 export const batchWords = (b: Pick<PriceBatch, 'items'>) => b.items.map(priceWords).join('\n');
 
-export const PRICE_PROMPT = (lines: string[]) => `The owner of a home lost in a fire, flood or burglary must list these belongings on a home insurance contents claim. Each line is one item and the room it was in:
-${lines.map((l, n) => `${n + 1}. ${l}`).join('\n')}
+/**
+ * The fixed instructions come first and the item lines last, so every batch shares the same opening text
+ * (the part Gemini's implicit cache can reuse once a prompt is long enough).
+ */
+export const PRICE_PROMPT = (lines: string[]) => `The owner of a home lost in a fire, flood or burglary must list belongings on a home insurance contents claim. Each numbered line at the end is one item and the room it was in.
 For each item, find a typical new replacement product for sale today. Search shops and makers' catalogues.
 Reply with only this JSON, no prose:
 {"items":[{"n":number,"make":string,"model":string,"usd":number,"url":string,"why":string}]}
-One entry per item, n is the item's line number. usd is the price of a new one today in the United States. url is the product page you found. why says in under 12 words why it is a fair replacement. Leave an item out if you found nothing.`;
+One entry per item, n is the item's line number. usd is the price of a new one today in the United States. url is the product page you found. why says in under 12 words why it is a fair replacement. Leave an item out if you found nothing.
+
+Items:
+${lines.map((l, n) => `${n + 1}. ${l}`).join('\n')}`;
 
 /** The reply in line order: a candidate per item, or undefined where the model found nothing usable. */
 export function parseSuggestions(text: string, count: number): (Candidate | undefined)[] {

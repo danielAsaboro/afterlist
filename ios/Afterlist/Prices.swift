@@ -32,15 +32,18 @@ enum Prices {
     static func batchWords(_ b: Batch) -> String { b.items.map(words).joined(separator: "\n") }
 
     /// Same prompt as the web's PRICE_PROMPT (src/prices.ts).
+    /// Fixed instructions first, the item lines last, so every batch shares its opening text. Same as the web's PRICE_PROMPT.
     static func prompt(_ lines: [String]) -> String {
         """
-        The owner of a home lost in a fire, flood or burglary must list these belongings on a home insurance contents claim. Each line is one item and the room it was in:
-        \(lines.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n"))
+        The owner of a home lost in a fire, flood or burglary must list belongings on a home insurance contents claim. Each numbered line at the end is one item and the room it was in.
         For each item, find a typical new replacement product for sale today. Search shops and makers' catalogues.
         Reply with only this JSON, no prose:
         {"items":[{"n":number,"make":string,"model":string,"usd":number,"url":string,"why":string}]}
         One entry per item, n is the item's line number. usd is the price of a new one today in the United States. url is the product page you found. why says in under 12 words why it is a fair replacement. Leave an item out if you found nothing.
-        """
+
+        Items:
+
+        """ + lines.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
     }
 
     /// The reply in line order: a candidate per item, or nil where the model found nothing usable.

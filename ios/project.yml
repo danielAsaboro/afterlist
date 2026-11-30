@@ -61,6 +61,11 @@ targets:
       - path: Afterlist/Prices.swift
       - path: Afterlist/Letter.swift
       - path: Afterlist/Config.swift
+      - path: Afterlist/Intake.swift
+      - path: Afterlist/PrintedLabel.swift
+      - path: Afterlist/Help.swift
+      - path: Afterlist/Copy.swift
+      - path: Afterlist/Line.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.afterlist.tests

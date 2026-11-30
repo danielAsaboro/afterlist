@@ -17,8 +17,9 @@ struct Movie: Transferable {
     }
 }
 
-/// One cloud call: what went, its bytes, and the tokens the cloud reported for it.
-struct SentEntry: Codable, Identifiable, Sendable { var id = UUID(); var what: String; var bytes: Int; var tokens: Int? = nil }
+/// One cloud call: what went, its bytes, and the tokens the cloud reported for it. `cached` is the part of the prompt Gemini
+/// says it served from its implicit cache (usageMetadata.cachedContentTokenCount); nil or 0 when none.
+struct SentEntry: Codable, Identifiable, Sendable { var id = UUID(); var what: String; var bytes: Int; var tokens: Int? = nil; var cached: Int? = nil }
 /// Bytes handed to one of the household's own devices over the same Wi-Fi link: never through a server.
 struct HandedEntry: Codable, Identifiable, Sendable { var id = UUID(); var to: String; var bytes: Int }
 
@@ -56,6 +57,10 @@ final class AppModel {
     var unasked: [String] { photos.filter { $0.status == .waiting && !consent.has($0.id) }.map(\.id) }
     func hasCloudYes(_ id: String) -> Bool { consent.has(id) }
     var busy = false
+    /// What the last add did, in plain words ("Already added: 1 photo."); shown and announced.
+    var notice = ""
+    /// Earlier scans by file hash (`Intake`): a file added again gets its result back without a model call.
+    private var scanCache: [String: Intake.CachedScan] = [:]
     let device = "This iPhone"
     private var seq = 0
     /// The owner's answers to "Same one?", by pair of sightings.
@@ -108,18 +113,63 @@ final class AppModel {
         busy = true
         defer { busy = false }
         let before = Set(photos.map(\.id))
+        var added = 0, reused = 0, retried = 0, dupePhotos = 0, dupeVideos = 0
+        var dupeHashes = Set<String>()
+        /// One file at a time, so a duplicate later in the same batch is caught by the copy just added.
+        func admit(_ hash: String?, video: Bool) -> Bool {
+            guard let hash else { return true } // no hash only means it can't be recognised as a duplicate
+            let plan = Intake.planAdd([hash], hash: { $0 }, photos: photos)
+            // A file whose earlier copy only failed is read again from scratch.
+            for id in plan.replace { try? FileManager.default.removeItem(at: imageURL(id)) }
+            photos.removeAll { plan.replace.contains($0.id) }
+            for k in photos.indices where plan.retry.contains(photos[k].id) { photos[k].status = .waiting; photos[k].error = nil }
+            retried += plan.retry.count
+            guard plan.add.isEmpty else { return true }
+            if video { dupeVideos += 1 } else { dupePhotos += 1 }
+            dupeHashes.insert(hash)
+            return false
+        }
         for pick in picks {
+            // Each file is hashed once, from its original bytes and on this iPhone, before any downscaling.
             if pick.supportedContentTypes.contains(where: { $0.conforms(to: .movie) }), let movie = try? await pick.loadTransferable(type: Movie.self) {
-                for (i, frame) in await frames(movie.url).enumerated() { store(frame, name: "Video frame \(i + 1)") }
+                let hash = await Task.detached { Intake.sha256Hex(file: movie.url) }.value
+                if admit(hash, video: true) {
+                    added += 1
+                    for (i, frame) in await frames(movie.url).enumerated() where store(frame, name: "Video frame \(i + 1)", hash: hash, frame: i) { reused += 1 }
+                }
                 try? FileManager.default.removeItem(at: movie.url)
             } else if let data = try? await pick.loadTransferable(type: Data.self), let img = UIImage(data: data) {
-                store(img, name: pick.itemIdentifier ?? "Photo")
+                let hash = Intake.sha256Hex(data)
+                if admit(hash, video: false) {
+                    added += 1
+                    if store(img, name: "Photo \(photos.count + 1)", hash: hash, frame: nil) { reused += 1 }
+                }
             }
         }
+        // The photo picker gives no file names, so duplicates are counted, not named.
+        let dupes = [dupePhotos > 0 ? plural(dupePhotos, "photo") : nil, dupeVideos > 0 ? plural(dupeVideos, "video") : nil].compactMap { $0 }
+        notice = [
+            added > 0 ? "Added \(plural(added, "file"))." : nil,
+            reused > 0 ? "\(plural(reused, "photo")) already read before, not read again." : nil,
+            dupes.isEmpty ? nil : "Already added: \(dupes.joined(separator: " and "))."
+            , retried > 0 ? "Reading \(plural(retried, "photo")) again." : nil,
+        ].compactMap { $0 }.joined(separator: " ")
+        if !notice.isEmpty { AccessibilityNotification.Announcement(notice).post() }
+        if reused > 0 { remerge() }
         save()
         pump()
-        // This batch only. Earlier photos the owner said Not now to stay unread until asked from Photos.
-        if cloudOffer { askCloud(photos.filter { !before.contains($0.id) && $0.status == .waiting }.map(\.id)) }
+        // This batch only, plus copies of it still unread. Earlier photos the owner said Not now to stay unread until asked from Photos.
+        if cloudOffer { askCloud(photos.filter { (!before.contains($0.id) || $0.hash.map(dupeHashes.contains) == true) && $0.status == .waiting && !consent.has($0.id) }.map(\.id)) }
+    }
+
+    /// Takes one photo off the list. Its scan stays cached by hash, so adding the file again needs no model call.
+    func removePhoto(_ id: String) {
+        guard let p = photos.first(where: { $0.id == id }), p.status != .scanning else { return }
+        photos.removeAll { $0.id == id }
+        try? FileManager.default.removeItem(at: imageURL(id))
+        notice = "Removed \(photoName(p.name))."
+        AccessibilityNotification.Announcement(notice).post()
+        remerge(); save()
     }
 
     /// Asks before anything leaves; the answer comes back through `answerCloud`.
@@ -132,12 +182,17 @@ final class AppModel {
         pump()
     }
 
-    private func store(_ img: UIImage, name: String) {
+    /// Keeps a small JPEG of `img`; true when an earlier scan of the same file was restored instead of reading it again.
+    private func store(_ img: UIImage, name: String, hash: String?, frame: Int?) -> Bool {
         seq += 1
         let id = "p\(seq)"
         let small = img.scaledToFit(768)
         try? small.jpegData(compressionQuality: 0.85)?.write(to: imageURL(id))
-        photos.append(Photo(id: id, name: name, device: device))
+        var p = Photo(id: id, name: name, device: device)
+        p.hash = hash; p.frame = frame
+        let earlier = Intake.recall(scanCache, p)
+        photos.append(earlier ?? p)
+        return earlier != nil
     }
 
     private func frames(_ url: URL, every: Double = 2, max: Int = 12) async -> [UIImage] {
@@ -165,13 +220,13 @@ final class AppModel {
                 photos[i].status = .scanning
                 let id = photos[i].id
                 guard let cg = image(id)?.cgImage, let jpeg = try? Data(contentsOf: imageURL(id)) else { photos[i].status = .failed; photos[i].error = "Can’t read image"; continue }
-                let name = photos[i].name
+                let name = photoName(photos[i].name)
                 do {
                     // Every cloud byte is counted as it is sent, on one ledger line per photo.
                     var line: UUID?
                     let onSend: @MainActor (Int, Int) -> Void = { [weak self] n, t in
                         guard let self else { return }
-                        if line == nil { let e = SentEntry(what: "Photo “\(name)”, smaller copy, to scan", bytes: 0, tokens: 0); line = e.id; self.sent.append(e) }
+                        if line == nil { let e = SentEntry(what: "\(name.hasPrefix("Photo") ? name : "Photo “\(name)”"), smaller copy, to scan", bytes: 0, tokens: 0); line = e.id; self.sent.append(e) }
                         if let k = self.sent.firstIndex(where: { $0.id == line }) { self.sent[k].bytes += n; self.sent[k].tokens = (self.sent[k].tokens ?? 0) + t }
                     }
                     let r = try await scanGated(id, ScanImage(cg: cg, jpeg: jpeg), deviceReady: deviceReady, noDeviceModel: noDeviceModel, consent: consent, device: Counted(inner: Scanner.device, heard: ran), cloud: Counted(inner: Cloud.scanner(onSend: onSend), heard: ran))
@@ -180,7 +235,7 @@ final class AppModel {
                     if !photos[j].roomSetByUser { photos[j].room = r.room }
                     // Boxes and embeddings to tell objects apart across photos; a failure only loses the grouping.
                     let seen = await Objects.find(id, cg)
-                    if let k = photos.firstIndex(where: { $0.id == id }) { photos[k].sightings = seen }
+                    if let k = photos.firstIndex(where: { $0.id == id }) { photos[k].sightings = seen; scanCache = Intake.remember(scanCache, photos[k]) }
                 } catch {
                     if let j = photos.firstIndex(where: { $0.id == id }) { photos[j].status = .failed; photos[j].error = error.localizedDescription }
                 }
@@ -197,13 +252,30 @@ final class AppModel {
     }
 
     // MARK: items
-    func addSpoken(_ line: String) async throws {
-        let (r, source) = try await Cloud.parse(line)
-        ran(source)
-        if source == .inCloud { sent.append(SentEntry(what: "Your words: “\(line)”", bytes: line.utf8.count)) }
-        let key = itemKey(r.room, r.kind.rawValue, r.name)
+    /// Reads the owner's line into fields to check: Apple's on-device model if there is one, else fixed rules. Sends nothing.
+    func readLine(_ line: String) async -> Cloud.ReadLine {
+        let r = await Cloud.parse(line)
+        if let s = r.source { ran(s) }
+        return r
+    }
+
+    /// Only on the owner's tap: their words, shown first, to the cloud; counted on the ledger.
+    func tidyLine(_ line: String) async throws -> Cloud.ReadLine {
+        let r = try await Cloud.tidyLineInCloud(line) { [weak self] n, t, c in
+            self?.sent.append(SentEntry(what: "Your words, to tidy: “\(line)”", bytes: n, tokens: t, cached: c)); self?.save()
+        }
+        ran(.inCloud)
+        return r
+    }
+
+    /// Adds the fields the owner checked (and maybe corrected).
+    func addSpoken(_ f: LineFields) {
+        let kind = Kind(rawValue: f.kind)?.rawValue ?? "other"
+        let key = itemKey(f.room, kind, f.name)
         items.removeAll { $0.key == key }
-        remerge(items + [Item(key: key, room: r.room, kind: r.kind.rawValue, label: r.name, count: r.count, devices: [device], decision: .keep, origin: .spoken)])
+        var it = Item(key: key, room: f.room, kind: kind, label: f.name, count: f.count, devices: [device], decision: .keep, origin: .spoken)
+        it.manualUsd = f.usd
+        remerge(items + [it])
         save()
     }
 
@@ -216,17 +288,23 @@ final class AppModel {
 
     func identify(_ key: String, crop: UIImage, printed: String) async throws -> Cloud.Identified {
         guard let it = view.first(where: { $0.key == key }) else { throw Cloud.CloudError.noMatch }
-        let r = try await Cloud.identify(crop: crop, kind: it.kind, label: it.label, printed: printed) { [weak self] n, t in
-            self?.sent.append(SentEntry(what: "Crop of \(it.name)\(printed.isEmpty ? "" : " + printed text")", bytes: n, tokens: t))
+        let r = try await Cloud.identify(crop: crop, kind: it.kind, label: it.label, printed: printed) { [weak self] n, t, c in
+            self?.sent.append(SentEntry(what: "Crop of \(it.name)\(printed.isEmpty ? "" : " + printed text")", bytes: n, tokens: t, cached: c))
             self?.save()
         }
         ran(r.source)
         return r
     }
 
-    /// Printed text on the crop, read by Apple's on-device text recogniser. Not a model call, so not an AI run (as on Android).
+    /// Printed text on the crop: Apple Vision reads it, then Firebase's on-device model keeps only the make and model
+    /// (Cloud.labelFields, text only, never the cloud). That second step is a model call, so it counts as an AI run.
+    /// Without Firebase, or if the on-device model can't run, the Vision text is used as before (not a model call).
     func readLabel(_ crop: UIImage) async -> String {
-        await LabelReader.read(crop) ?? ""
+        guard let text = await LabelReader.read(crop), !text.isEmpty else { return "" }
+        guard Cloud.configured, Scanner.availability == .available else { return text }
+        guard let r = try? await Cloud.labelFields(text) else { return text }
+        ran(r.source)
+        return r.printed
     }
 
     /// The owner picked a candidate: this exact product, or a comparable one.
@@ -241,8 +319,8 @@ final class AppModel {
 
     /// Only the words shown in the sheet are sent; they are counted on the ledger once the reply comes back.
     func searchShops(_ words: String) async throws -> Cloud.Identified {
-        let r = try await Cloud.searchShops(words: words) { [weak self] n, t in
-            self?.sent.append(SentEntry(what: "Your words, to search shops: “\(words)”", bytes: n, tokens: t))
+        let r = try await Cloud.searchShops(words: words) { [weak self] n, t, c in
+            self?.sent.append(SentEntry(what: "Your words, to search shops: “\(words)”", bytes: n, tokens: t, cached: c))
             self?.save()
         }
         ran(r.source)
@@ -282,8 +360,8 @@ final class AppModel {
             for k in keys { update(k) { $0.suggestError = nil } }
             let quoted = b.items.map(Prices.words).joined(separator: "; ")
             do {
-                let r = try await Cloud.suggestPrices(b) { [weak self] n, t in
-                    self?.sent.append(SentEntry(what: "Item words, to suggest prices: “\(quoted)”", bytes: n, tokens: t))
+                let r = try await Cloud.suggestPrices(b) { [weak self] n, t, c in
+                    self?.sent.append(SentEntry(what: "Item words, to suggest prices: “\(quoted)”", bytes: n, tokens: t, cached: c))
                     self?.save()
                 }
                 ran(r.source)
@@ -291,6 +369,7 @@ final class AppModel {
                 for (n, it) in b.items.enumerated() {
                     if let c = r.perItem[n] {
                         found += 1
+                        if let h = r.searchHtml { suggestHtml[it.key] = h }
                         update(it.key) { $0.suggested = Suggested(make: c.make, model: c.model, usd: c.usd, url: c.url, why: c.why, sources: r.sources, source: r.source, bytesSent: share) }
                     } else {
                         failed += 1
@@ -307,10 +386,12 @@ final class AppModel {
         return (found, failed, error)
     }
 
-    func acceptSuggestion(_ key: String) { update(key) { if let s = $0.suggested { $0.price = s.accepted; $0.suggested = nil } } }
+    /// Google Search suggestion markup per item, shown with its price suggestion (Google requires it). In memory only.
+    var suggestHtml: [String: String] = [:]
+    func acceptSuggestion(_ key: String) { suggestHtml[key] = nil; update(key) { if let s = $0.suggested { $0.price = s.accepted; $0.suggested = nil } } }
     /// Accept the source, and put its price in the owner's own field to change.
-    func editSuggestion(_ key: String) { update(key) { if let s = $0.suggested { $0.price = s.accepted; $0.manualUsd = s.usd; $0.suggested = nil } } }
-    func skipSuggestion(_ key: String) { update(key) { $0.suggested = nil } }
+    func editSuggestion(_ key: String) { suggestHtml[key] = nil; update(key) { if let s = $0.suggested { $0.price = s.accepted; $0.manualUsd = s.usd; $0.suggested = nil } } }
+    func skipSuggestion(_ key: String) { suggestHtml[key] = nil; update(key) { $0.suggested = nil } }
 
     // MARK: cover letter (only the kept list is sent; the owner's details are filled in here)
     /// The last letter as it came back, placeholders kept. In memory only.
@@ -319,8 +400,8 @@ final class AppModel {
     func filled(_ text: String) -> String { Letter.fill(text, name: household, insurer: insurer, policy: policyNumber) }
 
     func writeLetter(_ onText: @escaping @MainActor (String) -> Void) async throws -> Cloud.Written {
-        let r = try await Cloud.writeLetter(letterPrompt, onText: { [weak self] t in onText(self?.filled(t) ?? t) }) { [weak self] n, t in
-            self?.sent.append(SentEntry(what: "Kept list, to write the cover letter", bytes: n, tokens: t))
+        let r = try await Cloud.writeLetter(letterPrompt, onText: { [weak self] t in onText(self?.filled(t) ?? t) }) { [weak self] n, t, c in
+            self?.sent.append(SentEntry(what: "Kept list, to write the cover letter", bytes: n, tokens: t, cached: c))
             self?.save()
         }
         letterText = r.text
@@ -345,7 +426,7 @@ final class AppModel {
     func wipe() {
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("photos"), withIntermediateDirectories: true)
-        photos = []; items = []; sent = []; runs = Runs(); seq = 0; answers = [:]; consent.clear()
+        photos = []; items = []; sent = []; runs = Runs(); seq = 0; answers = [:]; consent.clear(); scanCache = [:]; notice = ""
         shared = []; handed = []; letterText = ""; household = ""; insurer = ""; policyNumber = ""
     }
 
@@ -372,11 +453,11 @@ final class AppModel {
     private struct Saved: Codable {
         var seq: Int; var photos: [Photo]; var items: [Item]; var sent: [SentEntry]; var limit: Double; var ca: Bool; var answers: [String: Bool]?
         var shared: [Item]?; var handed: [HandedEntry]?; var name: String?; var household: String?; var insurer: String?; var policyNumber: String?
-        var runs: Runs?
+        var runs: Runs?; var scans: [String: Intake.CachedScan]?
     }
     func save() {
         let s = Saved(seq: seq, photos: photos.map { var p = $0; if p.status == .scanning { p.status = .waiting }; return p }, items: items, sent: sent, limit: limit, ca: californiaTotalLoss, answers: answers,
-                      shared: shared, handed: handed, name: myName, household: household, insurer: insurer, policyNumber: policyNumber, runs: runs)
+                      shared: shared, handed: handed, name: myName, household: household, insurer: insurer, policyNumber: policyNumber, runs: runs, scans: scanCache)
         try? JSONEncoder().encode(s).write(to: dir.appendingPathComponent("state.json"))
     }
     private func restore() {
@@ -386,6 +467,7 @@ final class AppModel {
         shared = s.shared ?? []; handed = s.handed ?? []; myName = s.name ?? myName
         household = s.household ?? ""; insurer = s.insurer ?? ""; policyNumber = s.policyNumber ?? ""
         runs = s.runs ?? Runs()
+        scanCache = s.scans ?? [:]
         remerge(s.items)
     }
 }

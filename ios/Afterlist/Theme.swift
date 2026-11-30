@@ -117,7 +117,52 @@ struct SourceTag: View {
 
 struct SectionLabel: View {
     let text: String
-    var body: some View { Text(text).font(.title3.weight(.semibold)).foregroundStyle(Pal.ink).accessibilityAddTraits(.isHeader) }
+    var info: HelpKey? = nil
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(text).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            if let info { InfoButton(key: info) }
+        }
+        .foregroundStyle(Pal.ink)
+    }
+}
+
+/// The summary line under a page's title: counts and totals only.
+struct PageSummary: View {
+    let text: String
+    var body: some View { Text(text).font(.subheadline).foregroundStyle(Pal.ink2).monospacedDigit().frame(maxWidth: .infinity, alignment: .leading) }
+}
+
+/// The small label over a group of cards, with its count or total on the right.
+struct GroupLabel: View {
+    let title: String
+    var aside: String? = nil
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title).font(.subheadline.weight(.semibold))
+            Spacer(minLength: 8)
+            if let aside { Text(aside).font(.footnote).monospacedDigit().multilineTextAlignment(.trailing) }
+        }
+        .foregroundStyle(Pal.ink2).padding(.top, 8)
+        .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// What to do next when a page has nothing to show: icon, title, one line, then the actions (primary first).
+struct EmptyState<Actions: View>: View {
+    let icon: String
+    let title: String
+    let line: String
+    @ViewBuilder var actions: Actions
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: icon).font(.title2).foregroundStyle(Pal.ink2).frame(width: 56, height: 56).background(Pal.soft, in: .circle).accessibilityHidden(true)
+            Text(title).font(.headline).multilineTextAlignment(.center)
+            Text(line).font(.subheadline).foregroundStyle(Pal.ink2).multilineTextAlignment(.center)
+            actions
+        }
+        .padding(24).frame(maxWidth: .infinity).card(28)
+    }
 }
 
 /// A labelled text field.
@@ -166,7 +211,31 @@ struct Flow: Layout {
 }
 
 /// US dollars as the web and Android show them ("$1,299"), whatever the phone's region.
-func usd(_ v: Double) -> String { v.formatted(.currency(code: "USD").precision(.fractionLength(0)).locale(Locale(identifier: "en_US"))) }
 /// Same as the web: "0 bytes", "251.9 KB", "6.1 MB".
 func bytes(_ n: Int) -> String { n < 1024 ? "\(n) bytes" : n < 1024 * 1024 ? String(format: "%.1f KB", Double(n) / 1024) : String(format: "%.1f MB", Double(n) / 1024 / 1024) }
 extension Room { var title: String { rawValue.prefix(1).uppercased() + rawValue.dropFirst() } }
+
+/// Every sheet the same way (design.md: Sheets): card background, a short inline title, Close always on the right,
+/// a drag indicator, and no swipe-to-dismiss while something is being sent.
+struct SheetChrome: ViewModifier {
+    let title: String
+    var close = "Close"
+    var busy = false
+    let onClose: () -> Void
+    func body(content: Content) -> some View {
+        content
+            .background(Pal.card)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Pal.card, for: .navigationBar)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(close, action: onClose).fontWeight(.semibold).tint(Pal.ink).disabled(busy) } }
+            .interactiveDismissDisabled(busy)
+            .presentationBackground(Pal.card)
+            .presentationDragIndicator(.visible)
+    }
+}
+extension View {
+    func sheetChrome(_ title: String, close: String = "Close", busy: Bool = false, onClose: @escaping () -> Void) -> some View {
+        modifier(SheetChrome(title: title, close: close, busy: busy, onClose: onClose))
+    }
+}

@@ -24,12 +24,15 @@ fun priceBatches(items: List<Item>, max: Int = PER_CALL): List<PriceBatch> {
 /** The exact words that leave the phone for one batch, one line per item. Their UTF-8 size is what the ledger counts. */
 fun batchWords(b: PriceBatch) = b.items.joinToString("\n", transform = ::priceWords)
 
-fun pricePrompt(lines: List<String>) = """The owner of a home lost in a fire, flood or burglary must list these belongings on a home insurance contents claim. Each line is one item and the room it was in:
-${lines.mapIndexed { n, l -> "${n + 1}. $l" }.joinToString("\n")}
+/** Fixed instructions first, the item lines last, so every batch shares its opening text. Same as the web's PRICE_PROMPT. */
+fun pricePrompt(lines: List<String>) = """The owner of a home lost in a fire, flood or burglary must list belongings on a home insurance contents claim. Each numbered line at the end is one item and the room it was in.
 For each item, find a typical new replacement product for sale today. Search shops and makers' catalogues.
 Reply with only this JSON, no prose:
 {"items":[{"n":number,"make":string,"model":string,"usd":number,"url":string,"why":string}]}
-One entry per item, n is the item's line number. usd is the price of a new one today in the United States. url is the product page you found. why says in under 12 words why it is a fair replacement. Leave an item out if you found nothing."""
+One entry per item, n is the item's line number. usd is the price of a new one today in the United States. url is the product page you found. why says in under 12 words why it is a fair replacement. Leave an item out if you found nothing.
+
+Items:
+""" + lines.mapIndexed { n, l -> "${n + 1}. $l" }.joinToString("\n")
 
 /** The reply in line order: a candidate per item, or null where the model found nothing usable. */
 fun parseSuggestions(text: String, count: Int): List<Candidate?> {

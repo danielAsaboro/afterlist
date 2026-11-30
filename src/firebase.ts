@@ -1,10 +1,11 @@
 import { initializeApp } from 'firebase/app';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
-import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, type LanguageModelCreateOptions } from 'firebase/ai';
+import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, ThinkingLevel, type LanguageModelCreateOptions } from 'firebase/ai';
 import { fetchAndActivate, getRemoteConfig, getString } from 'firebase/remote-config';
-import { DEFAULTS, defaultStrings, KEYS, readConfig, type Config } from './config';
+import { DEFAULTS, defaultStrings, KEYS, readConfig, takesThinkingLevel, type Config } from './config';
 import { KINDS, ROOMS, isRoom, type Room } from './vocab';
 import { cleanPrinted, parseCandidates, type Candidate, type Source } from './inventory';
+import { parseLineOnDevice, type Fields } from './line';
 import { callBytes, twoPass, type Pass, type Runner } from './cloudscan';
 import { PRICE_PROMPT, batchWords, parseSuggestions, priceWords, type PriceBatch } from './prices';
 export type { ScanResult } from './cloudscan';
@@ -104,11 +105,17 @@ function sourceOf(r: { inferenceSource?: string }): Source {
 }
 
 type Model = ReturnType<typeof getGenerativeModel>;
-type Reply = { usageMetadata?: { totalTokenCount?: number } };
+type Reply = { usageMetadata?: { totalTokenCount?: number; cachedContentTokenCount?: number } };
 /** Tokens the cloud billed for a reply, from its own usage metadata. */
 export const tokensOf = (r: Reply) => r.usageMetadata?.totalTokenCount ?? 0;
-/** Sends bytes once the request has gone out, and the reply's tokens when one came back. */
-export type OnSend = (bytes: number, tokens?: number) => void;
+/**
+ * Prompt tokens Gemini served from its implicit cache, as the reply reports them (0 when nothing was reused).
+ * Only the reply says this; nothing here guesses it. Our prompts put the fixed instructions first so a hit is possible,
+ * but most are shorter than the cache's minimum size, so this is usually 0.
+ */
+export const cachedOf = (r: Reply) => r.usageMetadata?.cachedContentTokenCount ?? 0;
+/** Sends bytes once the request has gone out, and the reply's tokens (and cached prompt tokens) when one came back. */
+export type OnSend = (bytes: number, tokens?: number, cached?: number) => void;
 /**
  * [onSend] hears the bytes of each cloud request that went out: on a reply, or on a failure after the
  * request was made. An App Check refusal happens before the request, so nothing left and nothing is counted.
@@ -122,7 +129,7 @@ async function pass(m: Model, prompt: string, base64: string, onSend?: OnSend): 
     if (!/appCheck\//.test((e as Error).message)) onSend?.(sent);
     throw e;
   }
-  onSend?.(sent, tokensOf(r.response));
+  onSend?.(sent, tokensOf(r.response), cachedOf(r.response));
   return { text: r.response.text(), source: sourceOf(r.response), bytesSent: sent };
 }
 
@@ -163,12 +170,54 @@ const lineModel = () => getGenerativeModel(ai, {
   inCloudParams: { model: config.cloudModel, generationConfig: { responseMimeType: 'application/json', responseJsonSchema: lineSchema, temperature: 0 } },
 });
 
-export async function parseLine(line: string, allowCloud: boolean) {
-  if (!allowCloud && !(await deviceAvailable(textOptions))) throw new Error('On-device model not ready');
+export interface ParsedLine extends Fields {
+  /** Where a model ran, or 'as_typed' when no model ran (read on this device by fixed rules, `line.ts`). */
+  source: Source | 'as_typed';
+  ms: number;
+  bytesSent: number;
+  tokens: number;
+}
+type LineOut = { room: string; kind: string; name: string; count: number };
+const fromModel = (line: string, out: LineOut, r: { inferenceSource?: string } & Reply, t0: number, bytesSent: number): ParsedLine => {
+  // The model never sees a price slot, so a price the owner said is kept from the rules.
+  const { usd } = parseLineOnDevice(line);
+  return { room: isRoom(out.room) ? out.room : ('other' as Room), kind: out.kind, name: out.name.trim() || line, count: Math.max(1, Math.min(50, Math.round(out.count) || 1)), ...(usd !== undefined ? { usd } : {}), ms: Math.round(performance.now() - t0), source: sourceOf(r), bytesSent, tokens: tokensOf(r) };
+};
+
+/**
+ * The owner's line → fields, never a dead end. With an on-device model: the model, on this device.
+ * Without one (or if it fails): fixed rules on this device, no model. Nothing is sent either way.
+ */
+export async function parseLine(line: string): Promise<ParsedLine> {
   const t0 = performance.now();
-  const r = await lineModel().generateContent(LINE_PROMPT(line));
-  const out = JSON.parse(r.response.text()) as { room: string; kind: string; name: string; count: number };
-  return { room: isRoom(out.room) ? out.room : ('other' as Room), kind: out.kind, name: out.name.trim() || line, count: Math.max(1, out.count || 1), ms: Math.round(performance.now() - t0), source: sourceOf(r.response), bytesSent: r.response.inferenceSource === 'in_cloud' ? new Blob([line]).size : 0 };
+  if (await deviceAvailable(textOptions)) {
+    try {
+      const r = await lineModel().generateContent(LINE_PROMPT(line));
+      return fromModel(line, JSON.parse(r.response.text()) as LineOut, r.response, t0, r.response.inferenceSource === 'in_cloud' ? new Blob([line]).size : 0);
+    } catch { /* fall through to the rules */ }
+  }
+  return { ...parseLineOnDevice(line), source: 'as_typed', ms: Math.round(performance.now() - t0), bytesSent: 0, tokens: 0 };
+}
+
+/** The cloud copy drops the bounds the cloud may reject ("too many states"); `fromModel` clamps the count. */
+const cloudLineSchema = { ...lineSchema, properties: { ...lineSchema.properties, name: { type: 'string' }, count: { type: 'integer' } } };
+/**
+ * Only on the owner's tap, after they have seen the exact words: the same prompt and schema in the cloud.
+ * [onSend] hears the bytes once the words have gone out.
+ */
+export async function tidyLineInCloud(line: string, onSend: OnSend): Promise<ParsedLine> {
+  if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment');
+  const t0 = performance.now();
+  const bytes = new Blob([LINE_PROMPT(line)]).size;
+  let r;
+  try {
+    r = await cloudJson(cloudLineSchema).generateContent(LINE_PROMPT(line));
+  } catch (e) {
+    if (!/app.?check/i.test(String(e))) onSend(bytes);
+    throw new Error(cloudError(e));
+  }
+  onSend(bytes, tokensOf(r.response), cachedOf(r.response));
+  return fromModel(line, JSON.parse(r.response.text()) as LineOut, r.response, t0, bytes);
 }
 
 // ---------- 3. Identify one item: label text read on-device, then candidates from the cloud with search. ----------
@@ -192,15 +241,18 @@ export async function readLabel(cropBase64: string): Promise<string> {
 /** With thinking on, Gemini also returns a short summary of how it searched and compared ("How it matched"). */
 const identifyModel = () => getGenerativeModel(ai, { mode: InferenceMode.ONLY_IN_CLOUD, inCloudParams: { model: config.cloudModel, tools: [{ googleSearch: {} }, { urlContext: {} }], generationConfig: { temperature: 0.2, ...(config.identifyThinking ? { thinkingConfig: { includeThoughts: true } } : {}) } } });
 
-export const IDENTIFY_PROMPT = (kind: string, label: string | undefined, printed: string) => `This cropped photo shows one household item (${label ?? kind}) that was lost in a fire, flood or burglary. The owner must list it on a home insurance contents claim.
-${printed ? `Text printed on the item: "${printed}". Treat it as the strongest evidence.\n` : ''}Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match.
+/** Fixed instructions first, the item last, so identify calls share their opening text (see `cachedOf`). Same on iOS and Android. */
+export const IDENTIFY_PROMPT = (kind: string, label: string | undefined, printed: string) => `The owner of a home lost in a fire, flood or burglary must list one household item on a home insurance contents claim. The photo is a crop of that item.
+Find the exact product if you can. Search shops and the maker's catalogue, and compare shape, materials, legs, handles, seams and hardware with the photo. Lookalikes from other makers are common, so only call it exact when the details match. If text printed on the item is given below, treat it as the strongest evidence.
 Reply with only this JSON, no prose:
 {"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
-Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words. If you cannot find the exact product, give the closest comparable new products.`;
+Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words. If you cannot find the exact product, give the closest comparable new products.
 
-export interface Identified { candidates: Candidate[]; sources: { title: string; uri: string }[]; source: Source; bytesSent: number; searchHtml?: string; tokens: number; read: string[]; thinking?: string }
+Item: ${label ?? kind}${printed ? `\nText printed on the item: "${printed}"` : ''}`;
 
-type Grounded = { text(): string; thoughtSummary?: () => string | undefined; inferenceSource?: string; usageMetadata?: { totalTokenCount?: number }; candidates?: { groundingMetadata?: { groundingChunks?: { web?: { uri?: string; title?: string } }[]; searchEntryPoint?: { renderedContent?: string } }; urlContextMetadata?: { urlMetadata?: { retrievedUrl?: string; urlRetrievalStatus?: string }[] } }[] };
+export interface Identified { candidates: Candidate[]; sources: { title: string; uri: string }[]; source: Source; bytesSent: number; searchHtml?: string; tokens: number; cached: number; read: string[]; thinking?: string }
+
+type Grounded = { text(): string; thoughtSummary?: () => string | undefined; inferenceSource?: string; usageMetadata?: { totalTokenCount?: number; cachedContentTokenCount?: number }; candidates?: { groundingMetadata?: { groundingChunks?: { web?: { uri?: string; title?: string } }[]; searchEntryPoint?: { renderedContent?: string } }; urlContextMetadata?: { urlMetadata?: { retrievedUrl?: string; urlRetrievalStatus?: string }[] } }[] };
 /** Candidates plus the proof: search sources, the Search suggestion, and the shop pages URL context actually read. */
 function grounded(res: Grounded, bytesSent: number): Identified {
   const candidates = parseCandidates(res.text());
@@ -209,7 +261,7 @@ function grounded(res: Grounded, bytesSent: number): Identified {
   const meta = c0?.groundingMetadata;
   const sources = (meta?.groundingChunks ?? []).flatMap((c) => (c.web?.uri ? [{ title: c.web.title ?? c.web.uri, uri: c.web.uri }] : [])).slice(0, 3);
   const read = (c0?.urlContextMetadata?.urlMetadata ?? []).flatMap((u) => (u.retrievedUrl && u.urlRetrievalStatus === 'URL_RETRIEVAL_STATUS_SUCCESS' ? [u.retrievedUrl] : []));
-  return { candidates, sources, source: sourceOf(res), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent, tokens: tokensOf(res), read, thinking: res.thoughtSummary?.()?.trim() || undefined };
+  return { candidates, sources, source: sourceOf(res), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent, tokens: tokensOf(res), cached: cachedOf(res), read, thinking: res.thoughtSummary?.()?.trim() || undefined };
 }
 
 /** [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal). */
@@ -223,17 +275,20 @@ export async function identifyItem(cropBase64: string, kind: string, label: stri
     if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
     throw e;
   }
-  onSend(bytesSent, tokensOf(r.response));
+  onSend(bytesSent, tokensOf(r.response), cachedOf(r.response));
   return grounded(r.response, bytesSent);
 }
 
 // ---------- 4. Search shops by the owner's words: ONLY_IN_CLOUD with Google Search. ----------
 // Only the words the owner typed or said leave the device, shown to them first; no photo, no list.
-export const SHOP_PROMPT = (words: string) => `The owner of a home lost in a fire, flood or burglary must list one belonging on a home insurance contents claim. In their own words it was: "${words}".
+/** Fixed instructions first, the owner's words last (see `cachedOf`). Same on iOS and Android. */
+export const SHOP_PROMPT = (words: string) => `The owner of a home lost in a fire, flood or burglary must list one belonging on a home insurance contents claim. Their own words for it are at the end.
 Find that product, or if it is not specific enough, the closest comparable new products. Search shops and the maker's catalogue.
 Reply with only this JSON, no prose:
 {"candidates":[{"make":string,"model":string,"usd":number,"url":string,"why":string}]}
-Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words.`;
+Up to 3 candidates, most likely first. usd is the price of a new one today in the United States. url is the product page you found. why names the matching details in under 12 words.
+
+In their own words: "${words}"`;
 
 /** [onSend] hears the bytes once the request has gone out, on a reply or on a failure after sending (not on an App Check refusal). */
 export async function searchShops(words: string, onSend: OnSend): Promise<Identified> {
@@ -246,7 +301,7 @@ export async function searchShops(words: string, onSend: OnSend): Promise<Identi
     if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
     throw e;
   }
-  onSend(bytesSent, tokensOf(r.response));
+  onSend(bytesSent, tokensOf(r.response), cachedOf(r.response));
   return grounded(r.response, bytesSent);
 }
 
@@ -259,7 +314,7 @@ const letterModel = () => getGenerativeModel(ai, {
   inCloudParams: { model: config.cloudModel, generationConfig: { temperature: 0.3 } },
 });
 
-export interface Letter { text: string; source: Source; bytesSent: number; tokens: number }
+export interface Letter { text: string; source: Source; bytesSent: number; tokens: number; cached: number }
 /** Streams the letter into [onText]. [onSend] hears the bytes once the request went to the cloud (not when it ran on device). */
 export async function writeLetter(prompt: string, onText: (soFar: string) => void, onSend: OnSend): Promise<Letter> {
   const r = await letterModel().generateContentStream(prompt);
@@ -268,13 +323,20 @@ export async function writeLetter(prompt: string, onText: (soFar: string) => voi
   const res = await r.response;
   const source = sourceOf(res);
   const bytesSent = source === 'in_cloud' ? new Blob([prompt]).size : 0;
-  if (bytesSent) onSend(bytesSent, tokensOf(res));
-  return { text, source, bytesSent, tokens: source === 'in_cloud' ? tokensOf(res) : 0 };
+  const cached = source === 'in_cloud' ? cachedOf(res) : 0;
+  if (bytesSent) onSend(bytesSent, tokensOf(res), cached);
+  return { text, source, bytesSent, tokens: source === 'in_cloud' ? tokensOf(res) : 0, cached };
 }
 
 // ---------- 6. Suggest prices for kept items: ONLY_IN_CLOUD with Google Search, words only. ----------
 // One call per room batch. Only each item's name and room leave the device (batchWords), shown to the owner first; no photo.
-export interface Suggestions { perItem: (Candidate | undefined)[]; sources: { title: string; uri: string }[]; source: Source; bytesSent: number; searchHtml?: string; tokens: number }
+export interface Suggestions { perItem: (Candidate | undefined)[]; sources: { title: string; uri: string }[]; source: Source; bytesSent: number; searchHtml?: string; tokens: number; cached: number }
+
+/**
+ * Price lookups are simple and run in batches, so they think at the LOW level: less quota and a faster reply.
+ * No thought summary here ("How it matched" is only on identify and search shops). Older models that reject a level get none.
+ */
+const priceModel = () => getGenerativeModel(ai, { mode: InferenceMode.ONLY_IN_CLOUD, inCloudParams: { model: config.cloudModel, tools: [{ googleSearch: {} }, { urlContext: {} }], generationConfig: { temperature: 0.2, ...(takesThinkingLevel(config.cloudModel) ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}) } } });
 
 /** [onSend] hears the bytes once the request has gone out, on a reply or on a failure after sending (not on an App Check refusal). */
 export async function suggestPrices(batch: PriceBatch, onSend: OnSend): Promise<Suggestions> {
@@ -283,16 +345,16 @@ export async function suggestPrices(batch: PriceBatch, onSend: OnSend): Promise<
   const bytesSent = new Blob([words]).size;
   let r;
   try {
-    r = await identifyModel().generateContent(PRICE_PROMPT(batch.items.map(priceWords)));
+    r = await priceModel().generateContent(PRICE_PROMPT(batch.items.map(priceWords)));
   } catch (e) {
     if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
     throw e;
   }
-  onSend(bytesSent, tokensOf(r.response));
+  onSend(bytesSent, tokensOf(r.response), cachedOf(r.response));
   const perItem = parseSuggestions(r.response.text(), batch.items.length);
   const meta = r.response.candidates?.[0]?.groundingMetadata;
   const sources = (meta?.groundingChunks ?? []).flatMap((c) => (c.web?.uri ? [{ title: c.web.title ?? c.web.uri, uri: c.web.uri }] : [])).slice(0, 3);
-  return { perItem, sources, source: sourceOf(r.response), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent, tokens: tokensOf(r.response) };
+  return { perItem, sources, source: sourceOf(r.response), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent, tokens: tokensOf(r.response), cached: cachedOf(r.response) };
 }
 
 /** A cloud failure in words the owner can act on; the SDK's own message is long and technical. */

@@ -68,8 +68,11 @@ fun HomeScreen(vm: AppViewModel, onAddPhotos: () -> Unit, onAddLine: () -> Unit,
                             Text(shortModelState(vm), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         }
                     }
-                    Spacer(Modifier.height(40.dp))
-                    Text("Your list unlocks", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(28.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Your list unlocks", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                        InfoButton(HelpKey.UNLOCKS, Color.White)
+                    }
                     Text(usd(pr.unlocks), color = Color.White, fontSize = 46.sp, fontWeight = FontWeight.Bold, letterSpacing = (-1).sp)
                     if (vm.californiaTotalLoss) Text("+ ${usd(pr.advance)} paid without a list", color = Color.White, fontSize = 14.sp)
                     Spacer(Modifier.height(24.dp))
@@ -90,7 +93,11 @@ fun HomeScreen(vm: AppViewModel, onAddPhotos: () -> Unit, onAddLine: () -> Unit,
                         }
                         Row(Modifier.fillMaxWidth().background(pal.soft).padding(start = 20.dp, end = 10.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("Listed · limit ${usd(vm.limit)}", fontSize = 12.sp, color = pal.ink2)
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 30.dp)) {
+                                    // fill = false: the label wraps before it squeezes the ⓘ's 48dp target.
+                                    Text("${Terms.LISTED} · ${Terms.CONTENTS_LIMIT} ${usd(vm.limit)}", fontSize = 12.sp, color = pal.ink2, modifier = Modifier.weight(1f, fill = false))
+                                    InfoButton(HelpKey.LIMIT)
+                                }
                                 Text(usd(pr.listed), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                             }
                             DarkPill("Export list", icon = Ic.Export) { exportList(ctx, vm) }
@@ -117,6 +124,7 @@ fun HomeScreen(vm: AppViewModel, onAddPhotos: () -> Unit, onAddLine: () -> Unit,
                 ActionChip(Ic.Share, "Share list") { shareList(ctx, vm) }
             }
             if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), color = pal.ink, trackColor = pal.rule)
+            Notice(vm.notice, Modifier.padding(start = 20.dp, end = 20.dp, top = 10.dp))
         }
         if (rooms.isNotEmpty()) item {
             SectionLabel("Rooms", Modifier.padding(start = 20.dp, end = 12.dp, top = 28.dp, bottom = 14.dp), action = "See all") { open(Page.Items(null)) }
@@ -135,7 +143,7 @@ fun HomeScreen(vm: AppViewModel, onAddPhotos: () -> Unit, onAddLine: () -> Unit,
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(lastRead.found.joinToString(", ") { it.kind }.ifBlank { lastRead.name }.let(::cap), fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Tag(cap(lastRead.room)); SourceTag(lastRead.source ?: Source.ON_DEVICE, lastRead.ms) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Tag(cap(lastRead.room)); lastRead.source?.let { SourceTag(it, lastRead.ms) } }
                     }
                 }
             }

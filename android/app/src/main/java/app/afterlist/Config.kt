@@ -32,6 +32,9 @@ data class Config(
 private val MODEL = Regex("^gemini-[a-z0-9.-]+$")
 
 /** Reads raw strings (missing = null) into a config; anything malformed keeps its default. */
+/** Gemini 3 and later take a thinking level; 2.x and older reject it. Same rule as the web's takesThinkingLevel. */
+fun takesThinkingLevel(model: String) = !Regex("^gemini-[0-2][.-]").containsMatchIn(model)
+
 fun readConfig(raw: (String) -> String?, base: Config = Config.DEFAULTS): Config {
     fun str(k: String, d: String) = raw(k)?.trim()?.takeIf { MODEL.matches(it) } ?: d
     fun bool(k: String, d: Boolean) = when (raw(k)?.trim()?.lowercase()) { "true" -> true; "false" -> false; else -> d }

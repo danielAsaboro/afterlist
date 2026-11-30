@@ -104,6 +104,7 @@ struct HomeView: View {
                 .buttonStyle(.plain)
                 .padding(.horizontal, 20)
                 if model.busy { ProgressView().tint(Pal.ink).padding(20) }
+                if !model.notice.isEmpty { Text(model.notice).font(.subheadline).foregroundStyle(Pal.ink2).padding(.horizontal, 20).padding(.top, 10) }
                 if !rooms.isEmpty {
                     HStack {
                         SectionLabel(text: "Rooms")
@@ -160,7 +161,7 @@ struct HomeView: View {
                 }
                 .accessibilityLabel("\(model.modelState). Settings")
             }
-            Text("Your list unlocks").font(.body.weight(.medium)).padding(.top, 36)
+            HStack(spacing: 6) { Text("Your list unlocks").font(.body.weight(.medium)); InfoButton(key: .unlocks) }.padding(.top, 36)
             Text(usd(pr.unlocks)).font(.system(size: 46, weight: .bold)).tracking(-1).minimumScaleFactor(0.6).lineLimit(1)
             if model.californiaTotalLoss { Text("+ \(usd(pr.advance)) paid without a list").font(.subheadline) }
             Group {
@@ -178,7 +179,7 @@ struct HomeView: View {
                 .padding(20)
                 HStack {
                     VStack(alignment: .leading) {
-                        Text("Listed · limit \(usd(model.limit))").font(.caption).foregroundStyle(Pal.ink2)
+                        HStack(spacing: 6) { Text("\(Terms.listed) · \(Terms.contentsLimit) \(usd(model.limit))").font(.caption); InfoButton(key: .limit) }.foregroundStyle(Pal.ink2)
                         Text(usd(pr.listed)).font(.headline)
                     }
                     Spacer()
@@ -237,7 +238,8 @@ private struct RoomCard: View {
         let n = model.view.filter { $0.room == room && $0.decision != .reject }.count
         let cover = (ps.first { $0.status == .done } ?? ps.first).flatMap { model.image($0.id) }
         ZStack(alignment: .bottomLeading) {
-            if let cover { Image(uiImage: cover).resizable().scaledToFill() } else { Warm() }
+            // The photo fills behind a fixed-size frame, so a wide photo can't push the title off the card.
+            if let cover { Color.clear.overlay { Image(uiImage: cover).resizable().scaledToFill() }.clipped() } else { Warm() }
             LinearGradient(stops: [.init(color: .clear, location: 0.45), .init(color: .black.opacity(0.6), location: 1)], startPoint: .top, endPoint: .bottom)
             VStack(alignment: .leading, spacing: 2) {
                 Text(room.title).font(.title3.weight(.semibold))
@@ -272,7 +274,7 @@ struct Thumb: View {
 
 func photoTitle(_ p: Photo) -> String {
     let s = p.found.map(\.kind).joined(separator: ", ")
-    let t = s.isEmpty ? p.name : s
+    let t = s.isEmpty ? photoName(p.name) : s
     return t.prefix(1).uppercased() + t.dropFirst()
 }
 
@@ -287,15 +289,13 @@ struct PhotosView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 if model.photos.isEmpty {
-                    VStack(spacing: 16) {
-                        Image(systemName: "photo.on.rectangle").font(.largeTitle).foregroundStyle(Pal.ink2)
-                        Text("No photos yet").font(.headline)
+                    EmptyState(icon: "photo.on.rectangle", title: "No photos yet", line: "Add photos or videos of each room; they're read on this iPhone.") {
                         AddPhotos { Label("Add photos and videos", systemImage: "camera") }.buttonStyle(DarkPill(wide: true))
                     }
-                    .padding(24).frame(maxWidth: .infinity).card(28)
                 } else {
-                    Text("\(done) of \(model.photos.count) read on this iPhone" + (inCloud > 0 ? " · \(inCloud) in the cloud" : "")).font(.subheadline).foregroundStyle(Pal.ink2)
+                    PageSummary(text: "\(plural(model.photos.count, "photo")) · \(done) read on this iPhone" + (inCloud > 0 ? " · \(inCloud) in the cloud" : ""))
                     if model.busy { ProgressView().tint(Pal.ink) }
+                    if !model.notice.isEmpty { Text(model.notice).font(.subheadline).foregroundStyle(Pal.ink2) }
                     // With no on-device model, unread photos can be offered to the cloud again; it asks first.
                     if !unasked.isEmpty {
                         Button { model.askCloud(unasked) } label: {
@@ -312,7 +312,7 @@ struct PhotosView: View {
                     ForEach(Room.allCases, id: \.self) { r in
                         let ps = model.photos.filter { $0.room == r }
                         if !ps.isEmpty {
-                            Text(r.title).font(.subheadline.weight(.semibold)).foregroundStyle(Pal.ink2).padding(.top, 8)
+                            GroupLabel(title: r.title, aside: plural(ps.count, "photo"))
                             ForEach(ps) { p in
                                 NavigationLink(value: Route.photo(p.id)) { PhotoRow(photo: p) }.buttonStyle(.plain)
                             }
@@ -366,6 +366,7 @@ struct PhotoStatus: View {
 
 struct PhotoDetail: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
     let id: String
     var body: some View {
         ScrollView {
@@ -376,11 +377,13 @@ struct PhotoDetail: View {
                     }
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 8) { Tag(text: p.room.title); PhotoStatus(photo: p) }
-                        Text(p.name).font(.title2.weight(.semibold)).lineLimit(2)
+                        Text(photoTitle(p)).font(.title2.weight(.semibold)).lineLimit(2)
+                        Text(photoName(p.name)).font(.footnote).foregroundStyle(Pal.ink2).lineLimit(1)
                         if !p.found.isEmpty {
+                            GroupLabel(title: "Found in this photo", aside: plural(p.found.reduce(0) { $0 + $1.count }, "item"))
                             Flow {
                                 ForEach(p.found, id: \.kind) { f in
-                                    Text(f.count > 1 ? "\(f.kind) ×\(f.count)" : f.kind).font(.subheadline)
+                                    Text(cap(f.count > 1 ? "\(f.kind) ×\(f.count)" : f.kind)).font(.subheadline)
                                         .padding(.horizontal, 12).padding(.vertical, 6).overlay(Capsule().stroke(Pal.rule))
                                 }
                             }
@@ -388,12 +391,16 @@ struct PhotoDetail: View {
                         HStack(spacing: 12) {
                             Menu {
                                 ForEach(Room.allCases, id: \.self) { r in Button(r.title) { model.setRoom(p.id, r) } }
-                            } label: { Text("Room: \(p.room.title) ▾") }
-                            .buttonStyle(DarkPill(wide: true))
+                            } label: { Label("Room: \(p.room.title)", systemImage: "chevron.up.chevron.down") }
+                            .buttonStyle(SoftPill(wide: true))
                             NavigationLink(value: Route.items(p.room)) {
                                 Image(systemName: "list.bullet").font(.title3).foregroundStyle(Pal.ink).frame(width: 48, height: 48).card(24)
                             }
                             .accessibilityLabel("Items in this room")
+                        }
+                        if p.status != .scanning {
+                            Button { model.removePhoto(p.id); dismiss() } label: { Label("Remove photo", systemImage: "trash").font(.body.weight(.semibold)).foregroundStyle(Pal.failed) }
+                                .frame(minHeight: 44)
                         }
                     }
                     .padding(.horizontal, 10).padding(.bottom, 10)

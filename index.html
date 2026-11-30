@@ -8,6 +8,8 @@
   </head>
   <body data-page="tab">
     <!-- Views (Home, Photos, Profile, Settings, a room's items, one photo) are built by src/main.ts from the URL hash. -->
+    <!-- Wide screens: a sidebar (sections, rooms, the claim so far) in place of the bottom tabs. Built by src/main.ts. -->
+    <header id="side" class="side"></header>
     <main id="view" tabindex="-1"></main>
 
     <nav class="tabs" aria-label="Sections">
@@ -43,7 +45,7 @@
       </form>
     </dialog>
 
-    <dialog id="price" aria-labelledby="price-title">
+    <dialog id="price" class="sheet" aria-labelledby="price-title">
       <form method="dialog" class="price">
         <div class="section-bar">
           <h2 id="price-title">Find the model</h2>
@@ -121,7 +123,7 @@
       </form>
     </dialog>
 
-    <dialog id="link" aria-labelledby="link-title">
+    <dialog id="link" class="sheet" aria-labelledby="link-title">
       <div class="link">
         <div class="section-bar">
           <h2 id="link-title">Connect a device on this Wi-Fi</h2>

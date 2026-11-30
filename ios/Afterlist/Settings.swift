@@ -10,7 +10,9 @@ struct SettingsView: View {
         let done = model.photos.filter { $0.status == .done && $0.source != .inCloud }.count
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                SectionLabel(text: "On-device model")
+                let sentBytes = model.sent.reduce(0) { $0 + $1.bytes }
+                PageSummary(text: (model.deviceReady ? "On-device ready" : "No on-device model") + " · " + (sentBytes > 0 ? "\(bytes(sentBytes)) sent to cloud" : "Nothing sent to cloud"))
+                SectionLabel(text: "On-device model", info: .model)
                 HStack(spacing: 14) {
                     Badge(icon: "iphone", tint: model.deviceReady ? Pal.device : Pal.ink2, bg: model.deviceReady ? Pal.deviceBg : Pal.soft)
                     Text(model.modelState).font(.body.weight(.medium))
@@ -18,7 +20,7 @@ struct SettingsView: View {
                 }
                 .padding(16).card()
 
-                SectionLabel(text: "Where your data went").padding(.top, 12)
+                SectionLabel(text: "Where your data went", info: .data).padding(.top, 12)
                 VStack(alignment: .leading, spacing: 12) {
                     // Green and blue here mean only where something ran: on this iPhone, or in the cloud.
                     Ledger(icon: "iphone", tint: Pal.device, bg: Pal.deviceBg, label: "Read on this iPhone", value: plural(done, "photo"))
@@ -27,9 +29,10 @@ struct SettingsView: View {
                     if !model.handed.isEmpty {
                         Ledger(icon: "wifi", tint: Pal.ink2, bg: Pal.soft, label: "Sent to your devices on this Wi-Fi", value: bytes(model.handed.reduce(0) { $0 + $1.bytes }))
                     }
+                    GroupLabel(title: "What was sent")
                     if model.sent.isEmpty && model.handed.isEmpty { Text("No photo has left this iPhone").font(.footnote).foregroundStyle(Pal.ink2) }
-                    ForEach(model.sent) { s in Text("\(s.what) · \(bytes(s.bytes))\((s.tokens ?? 0) > 0 ? " · \(s.tokens!.formatted(.number.locale(Locale(identifier: "en_US")))) tokens" : "")").font(.footnote).foregroundStyle(Pal.ink2) }
-                    ForEach(model.handed) { h in Text("Photos and list to \(h.to), on this Wi-Fi · \(bytes(h.bytes))").font(.footnote).foregroundStyle(Pal.ink2) }
+                    ForEach(model.sent) { s in SentLine(what: withoutLibraryIDs(s.what), size: "\(bytes(s.bytes))\((s.tokens ?? 0) > 0 ? " · \(s.tokens!.formatted(.number.locale(Locale(identifier: "en_US")))) tokens" : "")\((s.cached ?? 0) > 0 ? " (\(s.cached!.formatted(.number.locale(Locale(identifier: "en_US")))) from cache)" : "")") }
+                    ForEach(model.handed) { h in SentLine(what: "Photos and list to \(h.to), on this Wi-Fi", size: bytes(h.bytes)) }
                 }
                 .padding(16).card()
 
@@ -72,6 +75,21 @@ private struct Ledger: View {
             Text(label)
             Spacer()
             Text(value).fontWeight(.semibold)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// One request in Where your data went: what left on the left, its size on the right, a hairline above.
+private struct SentLine: View {
+    let what: String, size: String
+    var body: some View {
+        VStack(spacing: 8) {
+            Divider()
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(what).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+                Text(size).font(.footnote).foregroundStyle(Pal.ink2).monospacedDigit().multilineTextAlignment(.trailing).frame(maxWidth: 140, alignment: .trailing)
+            }
         }
         .accessibilityElement(children: .combine)
     }
@@ -132,10 +150,8 @@ struct LetterSheet: View {
                 }
                 .padding(20)
             }
-            .background(Pal.card)
-            .navigationTitle("Cover letter")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Close") { dismiss() } }
+            .sheetChrome("Cover letter") { dismiss() }
+            .presentationDetents([.medium, .large])
         }
         .onAppear { if !model.letterText.isEmpty { text = model.filled(model.letterText) } }
     }

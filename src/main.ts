@@ -1,7 +1,7 @@
 import '@fontsource/atkinson-hyperlegible-next/400.css';
 import '@fontsource/atkinson-hyperlegible-next/700.css';
 import './style.css';
-import { availability, cloudConfigured, cloudScan, deviceScan, identifyItem, initializeDeviceModel, parseLine, readLabel, searchShops, suggestPrices, writeLetter, cloudError, config, loadConfig, onRan, type Availability, type Candidate, type Identified } from './firebase';
+import { availability, cloudConfigured, cloudScan, deviceScan, identifyItem, initializeDeviceModel, parseLine, readLabel, tidyLineInCloud, type ParsedLine, searchShops, suggestPrices, writeLetter, cloudError, config, loadConfig, onRan, type Availability, type Candidate, type Identified } from './firebase';
 import { CloudConsent, scanGated } from './cloudscan';
 import { acceptSuggested, combine, itemKey, lineTotal, mergeItems, parseShared, policy, toCsv, toShared, unitPrice, type Item, type Photo, type Seen } from './inventory';
 import { pairKey } from './group';
@@ -12,6 +12,10 @@ import { icon, type IconName } from './icons';
 import { labelFrom, parseQuery, searchItems, shopWords } from './search';
 import { batchWords, needsPrice, priceBatches, priceWords, type PriceBatch } from './prices';
 import { fillLetter, letterPrompt } from './letter';
+import { alreadyAdded, planAdd, recall, remember, sha256Hex, type ScanCache } from './intake';
+import { help, type HelpKey } from './help';
+import { info } from './info';
+import { TERMS, groupDigits, listSummary, plural, usd } from './copy';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 type Kid = Node | string | null | false | undefined;
@@ -22,9 +26,7 @@ const el = <K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string,
 };
 /** Sets attributes (aria-*, data-*) that aren't element properties. */
 const attrs = <E extends Element>(e: E, a: Record<string, string>) => { for (const [k, v] of Object.entries(a)) e.setAttribute(k, v); return e; };
-const usd = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 const bytes = (n: number) => (n < 1024 ? `${n} bytes` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const announce = (s: string) => { $('announcer').textContent = s; };
 
@@ -39,11 +41,13 @@ const view = () => combine(items, shared);
 /** Decisions and prices apply to every copy of an item, here and from other devices. */
 const eachCopy = (key: string, f: (i: Item) => void) => { for (const i of [...items, ...shared]) if (i.key === key) f(i); };
 const base64ById = new Map<string, string>();
+/** Earlier scans by file hash (src/intake.ts): a file added again gets its result back without a model call. */
+let scanCache: ScanCache = {};
 /** The owner's answers to "Same one?", by pair of sightings. */
 let answers: Record<string, boolean> = {};
 const remerge = () => { items = mergeItems(photos, items, answers); };
 /** Every cloud call: what went, its bytes, and the tokens the cloud reported for it. */
-const sent: { what: string; bytes: number; tokens?: number }[] = [];
+const sent: { what: string; bytes: number; tokens?: number; cached?: number }[] = [];
 /** Bytes handed to the household's own devices over the same Wi-Fi link: never through a server. */
 const handed: { to: string; bytes: number }[] = [];
 /** Every model call, by where the SDK says it ran. */
@@ -129,7 +133,8 @@ const fileInput = $<HTMLInputElement>('file');
 const pickPhotos = () => fileInput.click();
 fileInput.addEventListener('change', () => { void addFiles([...(fileInput.files ?? [])]); fileInput.value = ''; });
 // Drop photos anywhere on the page.
-document.body.addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('over'); });
+// Files dragged anywhere over the window: one overlay says what a drop does.
+document.body.addEventListener('dragover', (e) => { if (!e.dataTransfer?.types.includes('Files')) return; e.preventDefault(); document.body.classList.add('over'); });
 document.body.addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('over'); });
 document.body.addEventListener('drop', (e) => { e.preventDefault(); document.body.classList.remove('over'); void addFiles([...((e as DragEvent).dataTransfer?.files ?? [])]); });
 
@@ -137,28 +142,65 @@ async function addFiles(files: File[]) {
   const usable = files.filter((f) => /^image\/(jpeg|png|webp)$/.test(f.type) || f.type.startsWith('video/'));
   if (!usable.length) return;
   const before = new Set(photos.map((p) => p.id));
-  for (const f of usable) {
+  // Each file is hashed once, from its original bytes and on this device, before any downscaling.
+  // No hash (insecure page, unreadable file) only means it can't be recognised as a duplicate.
+  const hashed = await Promise.all(usable.map(async (f) => ({ f, name: f.name, hash: await f.arrayBuffer().then(sha256Hex).catch(() => '') })));
+  const plan = planAdd(hashed.filter((x) => x.hash), photos);
+  // A file whose earlier copy only failed is read again from scratch.
+  photos = photos.filter((p) => !plan.replace.includes(p.id));
+  for (const id of plan.replace) base64ById.delete(id);
+  for (const id of plan.retry) { const p = photos.find((x) => x.id === id); if (p) Object.assign(p, { status: 'waiting', error: undefined }); }
+  let reused = 0;
+  const add = (p: Photo) => {
+    const r = recall(scanCache, p);
+    if (r) { Object.assign(p, r); reused++; }
+    photos.push(p);
+  };
+  for (const { f, hash: h } of [...plan.add, ...hashed.filter((x) => !x.hash)]) {
+    const hash = h || undefined;
     try {
       if (f.type.startsWith('video/')) {
-        for (const fr of await videoFrames(f)) {
+        (await videoFrames(f)).forEach((fr, frame) => {
           const id = `p${++seq}`;
           base64ById.set(id, fr.base64);
-          photos.push({ id, name: `${f.name} @ ${fr.at.toFixed(0)}s`, url: fr.dataUrl, room: 'other', device: DEVICE, status: 'waiting', found: [] });
-        }
+          add({ id, name: `${f.name} @ ${fr.at.toFixed(0)}s`, url: fr.dataUrl, room: 'other', device: DEVICE, status: 'waiting', found: [], hash, frame });
+        });
       } else {
         const id = `p${++seq}`;
         base64ById.set(id, await imageFileToJpeg(f));
-        photos.push({ id, name: f.name, url: URL.createObjectURL(f), room: 'other', device: DEVICE, status: 'waiting', found: [] });
+        add({ id, name: f.name, url: URL.createObjectURL(f), room: 'other', device: DEVICE, status: 'waiting', found: [], hash });
       }
     } catch (e) {
-      photos.push({ id: `p${++seq}`, name: f.name, url: '', room: 'other', device: DEVICE, status: 'failed', error: (e as Error).message, found: [] });
+      photos.push({ id: `p${++seq}`, name: f.name, url: '', room: 'other', device: DEVICE, status: 'failed', error: (e as Error).message, found: [], hash });
     }
   }
-  announce(`Added ${plural(usable.length, 'file')}.`);
+  const n = usable.length - plan.dupes.length;
+  announce([
+    n ? `Added ${plural(n, 'file')}.` : '',
+    reused ? `${plural(reused, 'photo')} already read before, not read again.` : '',
+    alreadyAdded(plan.dupes.map((d) => d.name)),
+    plan.retry.length ? `Reading ${plural(plan.retry.length, 'photo')} again.` : '',
+  ].filter(Boolean).join(' '));
+  if (reused) remerge();
   render();
   pump();
-  // This batch only. Earlier photos the owner said Not now to stay unread until asked from Photos.
-  if (cloudOffer()) void askCloud(photos.filter((p) => !before.has(p.id) && p.status === 'waiting').map((p) => p.id));
+  // This batch only, plus copies of it still unread. Earlier photos the owner said Not now to stay unread until asked from Photos.
+  const dupeHashes = new Set(plan.dupes.map((d) => d.hash));
+  if (cloudOffer()) void askCloud(photos.filter((p) => (!before.has(p.id) || (p.hash && dupeHashes.has(p.hash))) && p.status === 'waiting' && !consent.has(p.id)).map((p) => p.id));
+}
+
+/** Takes one photo off the list. Its scan stays cached by hash, so adding the file again needs no model call. */
+function removePhoto(id: string) {
+  const p = photos.find((x) => x.id === id);
+  if (!p || p.status === 'scanning') return;
+  photos = photos.filter((x) => x.id !== id);
+  base64ById.delete(id);
+  roomSetByUser.delete(id);
+  if (p.url.startsWith('blob:')) URL.revokeObjectURL(p.url);
+  remerge();
+  announce(`Removed ${p.name}.`);
+  location.hash = '#/photos';
+  render();
 }
 
 // ---------- scan queue: one photo at a time, on this device; in the cloud only on the owner's yes ----------
@@ -168,6 +210,7 @@ const next = () => photos.find((x) => x.status === 'waiting' && (deviceReady || 
 async function pump() {
   if (scanning) return render();
   scanning = true;
+  let ran = 0;
   try {
     for (let p = next(); p; p = next()) {
       p.status = 'scanning';
@@ -182,6 +225,8 @@ async function pump() {
         if (!roomSetByUser.has(p.id)) p.room = r.room;
         // Boxes and embeddings to tell objects apart across photos; a failure only loses the grouping.
         try { p.sightings = await (await import('./objects')).findObjectsAt(p.id, p.url); } catch { p.sightings = []; }
+        scanCache = remember(scanCache, p);
+        ran++;
       } catch (e) {
         Object.assign(p, { status: 'failed', error: (e as Error).message });
       }
@@ -191,6 +236,8 @@ async function pump() {
   } finally {
     scanning = false;
   }
+  // Nothing read (all duplicates, or waiting for a yes): keep whatever was just said.
+  if (!ran) return;
   const done = photos.filter((p) => p.status === 'done');
   const inCloud = done.filter((p) => p.source === 'in_cloud').length;
   announce(`${done.length - inCloud} photos read on this device${inCloud ? `, ${inCloud} in the cloud` : ''}. ${items.length} things found.`);
@@ -202,28 +249,64 @@ const sayInput = $<HTMLInputElement>('say-input');
 function openSay() { $('say-error').textContent = ''; sayDlg.showModal(); sayInput.focus(); }
 $('say-close').addEventListener('click', () => sayDlg.close());
 sayDlg.addEventListener('click', (e) => { if (e.target === sayDlg) sayDlg.close(); }); // click on the backdrop
+/**
+ * Two steps: the owner's line is read into fields, shown here to check and correct, then added.
+ * With an on-device model it reads the line; without one, fixed rules on this device do (`line.ts`), so adding
+ * never fails. The cloud reads it only when the owner taps "Tidy with cloud AI", after seeing the exact words.
+ */
+let review: { line: string; r: ParsedLine } | null = null;
+const reviewBox = el('div', { className: 'say-review', hidden: true });
+document.querySelector('#say .say-row')!.after(reviewBox);
+sayInput.addEventListener('input', () => { if (review && sayInput.value.trim() !== review.line) { review = null; reviewBox.hidden = true; } });
+sayDlg.addEventListener('close', () => { review = null; reviewBox.hidden = true; reviewBox.replaceChildren(); });
+const sourceNote = (r: ParsedLine) => (r.source === 'as_typed' ? el('span', { className: 'tag' }, 'As typed · no AI') : tag(r.source, r.ms));
+function showReview(line: string, r: ParsedLine) {
+  review = { line, r };
+  const name = el('input', { value: r.name, autocomplete: 'off', maxLength: 60 });
+  const room = el('select');
+  for (const rm of ROOMS) room.append(el('option', { value: rm, selected: rm === r.room }, cap(rm)));
+  const count = el('input', { type: 'number', min: '1', max: '50', value: String(r.count), inputMode: 'numeric' });
+  const price = el('input', { inputMode: 'decimal', value: r.usd !== undefined ? String(r.usd) : '', placeholder: 'Price each, optional', autocomplete: 'off' });
+  const field = (label: string, input: HTMLElement, k: string) => { input.id = `say-${k}`; return el('label', { className: 'say-field', htmlFor: input.id }, el('span', { className: 'muted' }, label), input); };
+  const sync = () => { review!.r = { ...review!.r, name: name.value.trim() || r.name, room: room.value as Room, count: Math.max(1, Math.min(50, Math.round(Number(count.value)) || 1)), usd: Number(price.value.replace(/[^0-9.]/g, '')) > 0 ? Number(price.value.replace(/[^0-9.]/g, '')) : undefined }; };
+  for (const i of [name, room, count, price]) i.addEventListener('change', sync);
+  const tidy = r.source === 'as_typed' && cloudConfigured
+    ? el('div', { className: 'say-tidy' },
+      el('p', { className: 'muted' }, `No on-device AI here. To let cloud AI tidy it, only your words are sent: “${line}”`),
+      button('Tidy with cloud AI', async () => {
+        $('say-error').textContent = '';
+        try {
+          const t = await tidyLineInCloud(line, (n, tk, c) => { sent.push({ what: `Your words, to tidy: “${line}”`, bytes: n, tokens: tk, cached: c }); persist(); });
+          showReview(line, { ...t, bytesSent: 0, ...(t.usd === undefined && review?.r.usd !== undefined ? { usd: review.r.usd } : {}) }); // already in the ledger
+        } catch (err) { $('say-error').textContent = `Couldn’t tidy that: ${(err as Error).message}`; }
+      }, 'quiet'))
+    : null;
+  reviewBox.replaceChildren(
+    el('div', { className: 'tags' }, sourceNote(r), el('span', { className: 'muted' }, 'Check and correct, then add.')),
+    field('Name', name, 'name'), field('Room', room, 'room'), field('How many', count, 'count'), field('Price each ($)', price, 'price'), tidy ?? '');
+  reviewBox.hidden = false;
+}
 $('say').addEventListener('submit', async (e) => {
   e.preventDefault();
   const line = sayInput.value.trim();
   if (!line) return;
-  sayInput.disabled = true;
   $('say-error').textContent = '';
-  try {
-    const r = await parseLine(line, false);
-    const kind = isKind(r.kind) ? r.kind : 'other';
-    const key = itemKey(r.room, kind, r.name);
-    items = mergeItems(photos, [...items.filter((i) => i.key !== key), { key, room: r.room, kind, label: r.name, count: r.count, photoIds: [], devices: [DEVICE], confirmed: true, decision: 'keep', origin: 'spoken' }], answers);
-    if (r.bytesSent) sent.push({ what: `Your words: “${line}”`, bytes: r.bytesSent });
-    sayInput.value = '';
-    sayDlg.close();
-    announce(`Added ${r.name} to ${r.room}.`);
-  } catch (err) {
-    $('say-error').textContent = `Couldn’t add that: ${(err as Error).message}`;
-  } finally {
-    sayInput.disabled = false;
-    if (sayDlg.open) sayInput.focus();
-    render();
+  if (!review || review.line !== line) {
+    sayInput.disabled = true;
+    try { showReview(line, await parseLine(line)); } catch (err) { $('say-error').textContent = `Couldn’t read that: ${(err as Error).message}`; }
+    finally { sayInput.disabled = false; sayInput.focus(); }
+    return;
   }
+  (document.activeElement as HTMLElement | null)?.dispatchEvent(new Event('change')); // a field still being typed in
+  const r = review.r;
+  const kind = isKind(r.kind) ? r.kind : 'other';
+  const key = itemKey(r.room, kind, r.name);
+  items = mergeItems(photos, [...items.filter((i) => i.key !== key), { key, room: r.room, kind, label: r.name, count: r.count, photoIds: [], devices: [DEVICE], confirmed: true, decision: 'keep', origin: 'spoken', ...(r.usd !== undefined ? { manualUsd: r.usd } : {}) }], answers);
+  if (r.bytesSent) sent.push({ what: `Your words: “${line}”`, bytes: r.bytesSent, tokens: r.tokens });
+  sayInput.value = '';
+  sayDlg.close();
+  announce(`Added ${r.name} to ${r.room}${r.source === 'as_typed' ? ', as typed' : ''}.`);
+  render();
 });
 
 // Chrome's on-device speech recognition (processLocally). Mic buttons are hidden when the browser can't do it locally.
@@ -277,6 +360,7 @@ function searchBox(onChange: () => void, id: string) {
   const input = el('input', { type: 'search', id, value: query, placeholder: 'Search your items', autocomplete: 'off', enterKeyHint: 'search' });
   input.dataset.k = id;
   input.setAttribute('aria-describedby', `${id}-count`);
+  input.setAttribute('aria-keyshortcuts', '/');
   const set = (v: string) => { query = v; onChange(); };
   input.addEventListener('input', () => set(input.value));
   const mic = round('mic', 'Speak to search', () => void listen(mic, (t) => { input.value = t; set(t); input.focus(); }));
@@ -284,7 +368,7 @@ function searchBox(onChange: () => void, id: string) {
   mic.hidden = !speechOffered;
   const form = el('form', { className: 'search' },
     el('label', { htmlFor: id, className: 'visually-hidden' }, 'Search your items'),
-    el('span', { className: 'search-field' }, icon('search', 20), input), mic);
+    el('span', { className: 'search-field' }, icon('search', 20), input, attrs(el('kbd', { className: 'key-hint', title: 'Press / to search' }, '/'), { 'aria-hidden': 'true' })), mic);
   form.setAttribute('role', 'search');
   form.addEventListener('submit', (e) => { e.preventDefault(); input.blur(); onChange(); });
   return form;
@@ -347,7 +431,7 @@ $('find-send').addEventListener('click', async () => {
   btn.setAttribute('aria-disabled', 'true');
   $('find-result').textContent = 'Searching shops…';
   try {
-    const r = await searchShops(f.words, (n, t) => { sent.push({ what: `Your words, to search shops: “${f.words}”`, bytes: n, tokens: t }); persist(); });
+    const r = await searchShops(f.words, (n, t, c) => { sent.push({ what: `Your words, to search shops: “${f.words}”`, bytes: n, tokens: t, cached: c }); persist(); });
     $('find-result').textContent = `${plural(r.candidates.length, 'match', 'matches')} found in the cloud.`;
     btn.hidden = true;
     showShopCandidates(f, r);
@@ -459,7 +543,7 @@ function openPrice(it: Item) {
   const photo = photos.find((p) => it.photoIds.includes(p.id));
   if (!photo) return;
   pricing = it;
-  $('price-title').textContent = it.label ?? it.kind;
+  $('price-title').textContent = cap(it.label ?? it.kind);
   $('price-result').textContent = '';
   $('candidates').replaceChildren();
   $('price-search').replaceChildren();
@@ -523,7 +607,7 @@ $('crop-send').addEventListener('click', async () => {
   try {
     const b64 = await cropToJpeg(cropImg.src, crop);
     const it = pricing;
-    const r = await identifyItem(b64, it.kind, it.label, printed, (n, t) => { sent.push({ what: `Crop of ${it.label ?? it.kind}${printed ? ' + printed text' : ''}`, bytes: n, tokens: t }); persist(); });
+    const r = await identifyItem(b64, it.kind, it.label, printed, (n, t, c) => { sent.push({ what: `Crop of ${it.label ?? it.kind}${printed ? ' + printed text' : ''}`, bytes: n, tokens: t, cached: c }); persist(); });
     $('price-result').textContent = '';
     showCandidates(it, r);
     render();
@@ -548,7 +632,7 @@ async function runSuggest(batches: PriceBatch[]): Promise<{ found: number; faile
     for (const it of b.items) { priceAsking.add(it.key); eachCopy(it.key, (i) => (i.suggestError = undefined)); }
     render();
     try {
-      const r = await suggestPrices(b, (n, t) => { sent.push({ what: `Item words, to suggest prices: “${quoteWords(b)}”`, bytes: n, tokens: t }); persist(); });
+      const r = await suggestPrices(b, (n, t, c) => { sent.push({ what: `Item words, to suggest prices: “${quoteWords(b)}”`, bytes: n, tokens: t, cached: c }); persist(); });
       html ??= r.searchHtml;
       b.items.forEach((it, n) => {
         const c = r.perItem[n];
@@ -635,7 +719,7 @@ function suggestStrip(it: Item, name: string): HTMLElement | null {
     const html = suggestHtml.get(it.key);
     if (html) { search = el('div'); search.attachShadow({ mode: 'open' }).innerHTML = html; }
     return el('div', { className: 'suggest' },
-      el('div', { className: 'suggest-head' }, tag(s.source), el('span', { className: 'match suggested' }, 'Suggestion'),
+      el('div', { className: 'suggest-head' }, tag(s.source), el('span', { className: 'match suggested' }, 'Suggestion'), about('suggestion'),
         s.url ? el('a', { href: s.url, target: '_blank', rel: 'noopener noreferrer' }, nm) : el('strong', {}, nm),
         el('span', { className: 'suggest-usd' }, usd(s.usd))),
       s.why ? el('span', { className: 'muted' }, s.why) : null,
@@ -683,7 +767,7 @@ $('letter-send').addEventListener('click', async () => {
   const out = $('letter-text');
   const t0 = performance.now();
   try {
-    const r = await writeLetter(letterPrompt(view(), policyNow().listed), (t) => { out.textContent = fillLetter(t, letterDetails()); }, (n, t) => { sent.push({ what: 'Kept list, to write the cover letter', bytes: n, tokens: t }); persist(); });
+    const r = await writeLetter(letterPrompt(view(), policyNow().listed), (t) => { out.textContent = fillLetter(t, letterDetails()); }, (n, t, c) => { sent.push({ what: 'Kept list, to write the cover letter', bytes: n, tokens: t, cached: c }); persist(); });
     letterText = r.text;
     out.textContent = fillLetter(r.text, letterDetails());
     $('letter-tags').replaceChildren(tag(r.source, performance.now() - t0)!);
@@ -772,12 +856,22 @@ const withIcon = (name: IconName, text: string) => el('span', { className: 'with
 function round(name: IconName, label: string, onClick: () => void) {
   const b = button(icon(name, 22), onClick, 'round', `round:${label}`);
   b.setAttribute('aria-label', label);
+  b.title = label;
   return b;
 }
 function back(fallback: string) {
-  return round('back', 'Back', () => { if (navigated) history.back(); else location.hash = fallback; });
+  const b = round('back', 'Back', () => { if (navigated) history.back(); else location.hash = fallback; });
+  b.classList.add('back-btn');
+  return b;
 }
 const h1 = (text: string) => el('h1', { tabIndex: -1 }, text);
+/** A page's title with its summary line under it (counts and totals); the line can be refreshed in place. */
+const pageTitle = (text: string, sub: Kid = null) => el('div', { className: 'page-title' }, h1(text), el('p', { className: 'page-sub' }, sub));
+/** A labelled group of cards: a section label on the left, a short count or total on the right. */
+const groupHead = (title: string, aside?: string) => el('div', { className: 'group-head' }, el('h2', { className: 'group-title' }, title), aside ? el('span', { className: 'muted' }, aside) : null);
+/** An ⓘ with the words from help.ts; California numbers read live from Remote Config. */
+const about = (k: HelpKey) => info(() => help(k, { share: config.noListShare, cap: config.noListCap }));
+const titleWithInfo = (text: string, k: HelpKey) => el('div', { className: 'title-row' }, el('h2', { className: 'block-title' }, text), about(k));
 function sectionHead(title: string, link?: { text: string; href: string }) {
   return el('div', { className: 'section-head' }, el('h2', {}, title), link ? el('a', { href: link.href, className: 'see-all' }, link.text) : null);
 }
@@ -801,7 +895,7 @@ function homeView(): View {
   };
   const hero = el('section', { className: 'hero' },
     el('div', { className: 'hero-top' }, el('span', { className: 'brand' }, 'Afterlist'), pill),
-    h1('Your list unlocks'),
+    el('div', { className: 'title-row' }, h1('Your list unlocks'), about('unlocks')),
     el('p', { className: 'hero-amount' }, usd(pr.unlocks)),
     ca ? el('p', { className: 'hero-sub' }, `+ ${usd(pr.advance)} paid without a list`) : null,
     pending ? banner(String(pending), `${plural(pending, 'item')} to review`, '#/items')
@@ -812,7 +906,7 @@ function homeView(): View {
         el('h2', {}, `${plural(kept, 'item')} listed`),
         el('p', { className: 'meta' }, icon('tag', 16), pr.unpriced ? `${pr.unpriced} without a price` : kept ? 'All priced' : 'Nothing kept yet')),
       el('div', { className: 'summary-foot' },
-        el('div', {}, el('span', { className: 'muted' }, `Listed · limit ${usd(Number(limit) || 0)}`), el('strong', {}, usd(pr.listed))),
+        el('div', {}, el('span', { className: 'muted' }, `${TERMS.listed} · ${TERMS.contentsLimit} ${usd(Number(limit) || 0)} `, about('limit')), el('strong', {}, usd(pr.listed))),
         button(withIcon('export', 'Export list'), exportList, 'primary'))),
   );
 
@@ -873,11 +967,11 @@ function cloudScanButton() {
   return ids.length ? button(withIcon('cloud', `Scan ${plural(ids.length, 'unread photo')} in the cloud…`), () => void askCloud(ids), 'wide', 'cloud-scan') : null;
 }
 
-function photosView(): View {
+function photosView(selected?: string): View {
   const done = photos.filter((p) => p.status === 'done');
   const inCloud = done.filter((p) => p.source === 'in_cloud').length;
   const head = el('div', { className: 'page-head' },
-    el('div', {}, h1('Photos'), photos.length ? el('p', { className: 'muted' }, `${done.length - inCloud} of ${photos.length} read on this device${inCloud ? ` · ${inCloud} in the cloud` : ''}`) : null),
+    pageTitle('Photos', photos.length ? `${plural(photos.length, 'photo')} · ${done.length - inCloud} read on this device${inCloud ? ` · ${inCloud} in the cloud` : ''}` : null),
     round('plus', 'Add photos and videos', pickPhotos));
   if (!photos.length) {
     return { node: el('div', { className: 'page' }, head,
@@ -885,12 +979,12 @@ function photosView(): View {
   }
   const groups = ROOMS.map((r) => [r, photos.filter((p) => p.room === r)] as const).filter(([, ps]) => ps.length);
   return { node: el('div', { className: 'page' }, head, cloudScanButton(), ...groups.map(([r, ps]) => el('section', { className: 'group' },
-    el('h2', { className: 'group-title' }, cap(r)),
-    el('ul', { className: 'card-grid' }, ...ps.map((p) => el('li', {},
-      el('a', { href: `#/photo/${encodeURIComponent(p.id)}`, className: `card row-card ${p.status}` },
+    groupHead(cap(r), plural(ps.length, 'photo')),
+    el('ul', { className: 'card-grid photo-grid' }, ...ps.map((p) => el('li', {},
+      attrs(el('a', { href: `#/photo/${encodeURIComponent(p.id)}`, className: `card row-card ${p.status}` },
         p.url ? el('img', { src: p.url, alt: '', loading: 'lazy', className: 'row-thumb' }) : el('span', { className: 'row-thumb' }),
         el('span', { className: 'row-body' }, roomTag(p.room), el('strong', { className: 'ellipsis' }, photoTitle(p)), photoStatus(p)),
-        icon('chevron')))))))) };
+        icon('chevron')), p.id === selected ? { 'aria-current': 'true' } : {}))))))) };
 }
 
 function photoView(id: string): View {
@@ -903,85 +997,225 @@ function photoView(id: string): View {
   sel.addEventListener('change', () => { p.room = sel.value as Room; roomSetByUser.add(p.id); remerge(); render(); });
   const toRoom = el('a', { href: `#/items/${encodeURIComponent(p.room)}`, className: 'round' }, icon('list', 22));
   toRoom.setAttribute('aria-label', 'Items in this room');
-  return { node: el('div', { className: 'page narrow' },
-    el('div', { className: 'page-head' }, back('#/photos'), h1('Photo')),
-    el('article', { className: 'card photo-detail' },
+  toRoom.title = 'Items in this room';
+  const detail = el('article', { className: 'card photo-detail' },
       p.url ? el('img', { src: p.url, alt: '' }) : el('div', { className: 'noimg' }),
       el('div', { className: 'photo-body' },
         el('div', { className: 'tags' }, roomTag(p.room), photoStatus(p)),
-        el('h2', { className: 'ellipsis' }, p.name),
-        p.found.length ? el('ul', { className: 'chips' }, ...p.found.map((f) => el('li', {}, f.count > 1 ? `${f.kind} ×${f.count}` : f.kind))) : null,
-        el('div', { className: 'photo-actions' }, sel, toRoom)))) };
+        p.found.length ? el('section', { className: 'stack-sm' }, groupHead('Found in this photo', plural(p.found.reduce((n, f) => n + f.count, 0), 'item')),
+          el('ul', { className: 'chips' }, ...p.found.map((f) => el('li', {}, cap(f.count > 1 ? `${f.kind} ×${f.count}` : f.kind))))) : null,
+        el('div', { className: 'photo-actions' }, sel, toRoom),
+        p.status === 'scanning' ? null : button(withIcon('trash', 'Remove photo'), () => removePhoto(p.id), 'quiet danger', `remove:${p.id}`)));
+  // Wide screens: the photo opens in a panel beside the grid, so the owner never loses their place.
+  if (wide.matches) {
+    const close = button('Close', () => { location.hash = '#/photos'; }, '', 'panel:close');
+    close.setAttribute('aria-keyshortcuts', 'Escape');
+    close.title = 'Close (Esc)';
+    const panel = attrs(el('aside', { className: 'panel' }, el('div', { className: 'panel-head' }, el('div', { className: 'page-title' }, el('h2', { tabIndex: -1 }, photoTitle(p)), el('p', { className: 'page-sub' }, p.name)), close), detail), { 'aria-label': `Photo: ${photoTitle(p)}` });
+    return { node: el('div', { className: 'split' }, photosView(p.id).node, panel) };
+  }
+  return { node: el('div', { className: 'page narrow' },
+    el('div', { className: 'page-head' }, back('#/photos'), pageTitle(photoTitle(p), p.name)), detail) };
 }
 
 function itemsView(room?: Room): View {
   const all = view();
   const inRoom = room ? all.filter((i) => i.room === room) : all;
-  const head = el('div', { className: 'page-head' }, back('#/'), h1(room ? cap(room) : 'All items'), round('pen', 'Add from memory', openSay));
+  const kept = inRoom.filter((i) => i.decision === 'keep');
+  const summary = inRoom.length ? listSummary(inRoom.length, inRoom.filter((i) => i.decision === 'pending').length, kept.reduce((n, i) => n + lineTotal(i), 0)) : null;
+  const head = el('div', { className: 'page-head' }, back('#/'), pageTitle(room ? cap(room) : 'All items', summary), round('pen', 'Add from memory', openSay));
+  // A room's own photos, as a strip under the title: the proof behind its items.
+  const roomPhotos = room ? photos.filter((p) => p.room === room && p.url) : [];
+  const strip = roomPhotos.length ? el('section', { className: 'photo-strip-wrap' },
+    groupHead('Photos', plural(roomPhotos.length, 'photo')),
+    attrs(el('ul', { className: 'photo-strip' }, ...roomPhotos.map((p) => el('li', {},
+      attrs(el('a', { href: `#/photo/${encodeURIComponent(p.id)}` }, el('img', { src: p.url, alt: '', loading: 'lazy' })), { 'aria-label': `Photo: ${photoTitle(p)}` })))), { 'data-keep-scroll': `strip:${room}` })) : null;
   const meta = el('div', { className: 'items-meta' });
   const count = el('p', { id: 'items-search-count', className: 'muted search-count' });
   const body = el('div', {});
   // Typing redraws only the list below the field, so the field keeps focus and caret.
   const refresh = () => {
+    const k = (document.activeElement as HTMLElement | null)?.dataset?.k;
     const its = query.trim() ? searchItems(query, inRoom).map((h) => h.item) : inRoom;
     const pending = its.filter((i) => i.decision === 'pending');
     const keepAll = pending.length ? button('Keep all', () => { for (const it of pending) eachCopy(it.key, (i) => (i.decision = 'keep')); render(); }, 'toggle', 'keep-all') : null;
     const unpriced = cloudConfigured ? its.filter(needsPrice).length : 0;
     const suggestAll = unpriced ? button(withIcon('cloud', `Suggest prices (${unpriced})`), () => openPrices(its), 'toggle', 'suggest-all') : null;
     suggestAll?.setAttribute('aria-label', `Suggest prices for ${plural(unpriced, 'kept item')} without a price. Shows the words first.`);
-    meta.replaceChildren(el('span', { className: 'muted' }, `${plural(its.length, 'item')} · ${its.filter((i) => i.decision === 'keep').length} kept`), keepAll ?? '', suggestAll ?? '');
+    const bulk = wide.matches ? bulkBar(its, refresh) : null;
+    meta.replaceChildren(...(bulk ? [bulk] : [keepAll, suggestAll].filter((x): x is HTMLButtonElement => x !== null)));
+    meta.hidden = !meta.childElementCount;
     count.textContent = matchText(its.length);
     announceMatches(its.length);
-    if (!inRoom.length) return body.replaceChildren(el('div', { className: 'card empty' }, el('strong', {}, 'Nothing listed yet'), button(withIcon('pen', 'Add from memory'), openSay, 'primary')), ...(query.trim() ? [shopsButton() ?? ''] : []));
+    if (!inRoom.length) return body.replaceChildren(emptyState(room ? `Nothing in the ${room} yet` : 'Nothing listed yet', 'Add photos of the room, or type what was in it.', [
+      button(withIcon('camera', 'Add photos'), pickPhotos, 'primary'), button(withIcon('pen', 'Add from memory'), openSay)]), ...(query.trim() ? [shopsButton() ?? ''] : []));
+    if (wide.matches) {
+      // Redrawing the table keeps focus on the same checkbox or sort button.
+      body.replaceChildren(its.length ? itemsTable(its, !room, refresh) : '', shopsButton() ?? '');
+      const f = k ? [...document.querySelectorAll<HTMLElement>('[data-k]')].find((e) => e.dataset.k === k) : undefined;
+      if (f && document.activeElement !== f && /^(pick|sort):/.test(k!)) f.focus();
+      else if (k?.startsWith('bulk:') && !f) document.querySelector<HTMLElement>('[data-k="pick:all"]')?.focus();
+      return;
+    }
     // Search results keep their best-first order; otherwise rooms in order.
     const groups = query.trim() ? [[null, its] as const] : (room ? [room] : ROOMS).map((r) => [r, its.filter((i) => i.room === r)] as const).filter(([, g]) => g.length);
     body.replaceChildren(...groups.map(([r, g]) => el('section', { className: 'group' },
-      room || !r ? null : el('h2', { className: 'group-title' }, cap(r)),
+      room || !r ? null : groupHead(cap(r), listSummary(g.length, g.filter((i) => i.decision === 'pending').length, g.filter((i) => i.decision === 'keep').reduce((n, i) => n + lineTotal(i), 0))),
       el('ul', { className: 'card-grid items' }, ...g.map(itemCard)))), shopsButton() ?? '');
   };
   refresh();
-  return { node: el('div', { className: 'page' }, head, searchBox(refresh, 'items-search'), count, meta, body) };
+  return { node: el('div', { className: 'page' }, head, strip, inRoom.length ? searchBox(refresh, 'items-search') : null, count, meta, body) };
 }
+
+/** What to do next when a page has nothing to show: a title, one short line, and the actions. */
+function emptyState(title: string, line: string, actions: HTMLElement[]) {
+  return el('div', { className: 'card empty' }, el('span', { className: 'empty-icon' }, icon('list', 28)), el('strong', {}, title), el('p', { className: 'muted' }, line), el('div', { className: 'empty-actions' }, ...actions));
+}
+
+/** The item's own picture: where it was seen (a crop), else its first photo, else a pen for an item from memory. */
+function itemThumb(it: Item) {
+  const seen = it.objects?.[0]?.[0];
+  if (seen && photos.some((p) => p.id === seen.photoId && p.url)) return thumb(seen, '');
+  const url = it.photoIds.map((id) => photos.find((p) => p.id === id)?.url).find(Boolean);
+  if (url) return el('img', { className: 'thumb', src: url, alt: '', width: 56, height: 56, loading: 'lazy' });
+  return el('span', { className: 'thumb icon-thumb' }, icon(it.origin === 'spoken' ? 'pen' : 'list', 22));
+}
+
+const evidenceOf = (it: Item) => (it.origin === 'spoken' ? 'From memory' : it.origin === 'shared' ? `From ${it.devices.join(', ')}` : `${plural(it.photoIds.length, 'photo')}${it.devices.length > 1 ? ` · ${it.devices.length} devices` : ''}`);
+/** Keep / Not ours: a second press on the selected one puts the item back to review. */
+function decisionToggle(it: Item, label: string, d: 'keep' | 'reject', name?: string) {
+  const on = it.decision === d;
+  const b = button(on && d === 'keep' ? withIcon('check', label) : label, () => { const next = it.decision === d ? 'pending' : d; eachCopy(it.key, (i) => (i.decision = next)); render(); }, `toggle${on ? ' on' : ''}`, `${d}:${it.key}`);
+  b.setAttribute('aria-pressed', String(on));
+  if (name) b.setAttribute('aria-label', `${label}: ${name}`);
+  return b;
+}
+/** The owner's own price for a kept item, with Find model where a photo can be cropped. */
+function priceField(it: Item, name: string) {
+  const manual = el('input', { inputMode: 'numeric', value: it.manualUsd !== undefined ? groupDigits(String(it.manualUsd)) : '', placeholder: it.price ? groupDigits(String(it.price.usd)) : '0' });
+  manual.setAttribute('aria-label', `Your price for ${name}`);
+  manual.dataset.k = `price:${it.key}`;
+  manual.addEventListener('change', () => { const n = Number(manual.value.replace(/[^0-9.]/g, '')); eachCopy(it.key, (i) => (i.manualUsd = manual.value && n > 0 ? n : undefined)); render(); });
+  const find = it.photoIds.some((id) => base64ById.has(id)) && cloudConfigured ? button(it.price ? 'Change' : 'Find model', () => openPrice(it), 'quiet', `find:${it.key}`) : null;
+  find?.setAttribute('aria-label', `${it.price ? 'Change model' : 'Find model'}: ${name}`);
+  return el('div', { className: 'price-row' }, el('label', { className: 'money' }, el('span', { className: 'prefix' }, '$'), manual), find);
+}
+/** Where the price came from: its real provenance tag, the owner's verdict, the shop. */
+function priceSource(it: Item, name: string) {
+  if (!it.price) return null;
+  const p = it.price;
+  const label = [p.make, p.model].filter(Boolean).join(' ') || name;
+  const href = p.url || p.sources[0]?.uri;
+  return el('div', { className: 'price-source' }, tag(p.source),
+    p.match ? el('span', { className: `match ${p.match}` }, p.match === 'exact' ? 'Exact' : 'Comparable') : null,
+    p.match ? about('match') : null,
+    href ? el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label) : el('span', {}, label),
+    it.manualUsd !== undefined ? el('span', { className: 'muted' }, usd(p.usd)) : null);
+}
+const objectsOf = (it: Item, name: string) => (it.objects && (it.objects.length > 1 || it.unsure?.length)
+  ? el('ul', { className: 'objects' }, ...it.objects.map((o, n) => el('li', {}, thumb(o[0], `${name} ${n + 1}`), el('span', { className: 'muted' }, o.length > 1 ? `in ${o.length} photos` : '1 photo'))))
+  : null);
 
 function itemCard(it: Item) {
   const name = it.label ?? it.kind;
-  const evidence = it.origin === 'spoken' ? 'From memory' : it.origin === 'shared' ? `From ${it.devices.join(', ')}` : `${plural(it.photoIds.length, 'photo')}${it.devices.length > 1 ? ` · ${it.devices.length} devices` : ''}`;
-  const toggle = (label: string, d: 'keep' | 'reject') => {
-    const on = it.decision === d;
-    const b = button(on && d === 'keep' ? withIcon('check', label) : label, () => { const next = it.decision === d ? 'pending' : d; eachCopy(it.key, (i) => (i.decision = next)); render(); }, `toggle${on ? ' on' : ''}`, `${d}:${it.key}`);
-    b.setAttribute('aria-pressed', String(on));
-    return b;
-  };
-  let priceRow: HTMLElement | null = null;
-  if (it.decision === 'keep') {
-    const manual = el('input', { inputMode: 'numeric', value: it.manualUsd?.toString() ?? '', placeholder: '0' });
-    manual.setAttribute('aria-label', `Your price for ${name}`);
-    manual.dataset.k = `price:${it.key}`;
-    manual.addEventListener('change', () => { const n = Number(manual.value.replace(/[^0-9.]/g, '')); eachCopy(it.key, (i) => (i.manualUsd = manual.value && n > 0 ? n : undefined)); render(); });
-    priceRow = el('div', { className: 'price-row' },
-      el('label', { className: 'money' }, el('span', { className: 'prefix' }, '$'), manual),
-      it.photoIds.some((id) => base64ById.has(id)) && cloudConfigured ? button(it.price ? 'Change' : 'Find model', () => openPrice(it), 'quiet', `find:${it.key}`) : null);
-  }
-  let source: HTMLElement | null = null;
-  if (it.price) {
-    const p = it.price;
-    const label = [p.make, p.model].filter(Boolean).join(' ') || name;
-    const href = p.url || p.sources[0]?.uri;
-    source = el('div', { className: 'price-source' }, tag(p.source),
-      p.match ? el('span', { className: `match ${p.match}` }, p.match === 'exact' ? 'Exact' : 'Comparable') : null,
-      href ? el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label) : el('span', {}, label),
-      el('span', { className: 'muted' }, usd(p.usd)));
-  }
-  const objects = it.objects && (it.objects.length > 1 || it.unsure?.length)
-    ? el('ul', { className: 'objects' }, ...it.objects.map((o, n) => el('li', {}, thumb(o[0], `${name} ${n + 1}`), el('span', { className: 'muted' }, o.length > 1 ? `in ${o.length} photos` : '1 photo'))))
-    : null;
+  const evidence = evidenceOf(it);
   const ask = it.unsure?.[0];
   return el('li', { className: `card item ${it.decision}` },
     el('div', { className: 'item-head' },
+      itemThumb(it),
       el('div', {}, el('strong', { className: 'item-name' }, it.count > 1 ? `${name} ×${it.count}` : name), el('span', { className: 'muted' }, query.trim() ? `${cap(it.room)} · ${evidence}` : evidence)),
       unitPrice(it) !== undefined ? el('strong', { className: 'line-total' }, usd(lineTotal(it))) : null),
-    el('div', { className: 'item-actions' }, toggle('Keep', 'keep'), toggle('Not ours', 'reject')),
-    priceRow, suggestStrip(it, name), source, objects, ask ? sameOne(name, ask.a, ask.b) : null);
+    el('div', { className: 'item-actions' }, decisionToggle(it, 'Keep', 'keep'), decisionToggle(it, 'Not ours', 'reject')),
+    it.decision === 'keep' ? priceField(it, name) : null, suggestStrip(it, name), priceSource(it, name), objectsOf(it, name), ask ? sameOne(name, ask.a, ask.b) : null);
+}
+
+// ---------- desktop: the list as a table (wide screens only; phones keep the cards) ----------
+const wide = matchMedia('(min-width: 1024px)');
+type SortCol = 'item' | 'room' | 'count' | 'status' | 'total';
+let sortBy: { col: SortCol; dir: 1 | -1 } | null = null;
+/** Rows ticked for a bulk Keep / Not ours / Suggest prices. Kept in memory only. */
+const picked = new Set<string>();
+const STATUS_ORDER = { pending: 0, keep: 1, reject: 2 } as const;
+
+function sortRows(its: Item[]) {
+  if (!sortBy) return its;
+  const { col, dir } = sortBy;
+  const val = (i: Item): string | number => col === 'item' ? (i.label ?? i.kind).toLowerCase() : col === 'room' ? ROOMS.indexOf(i.room) : col === 'count' ? i.count : col === 'status' ? STATUS_ORDER[i.decision] : unitPrice(i) !== undefined ? lineTotal(i) : -1;
+  return [...its].sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * dir; });
+}
+
+/** Bulk actions over the ticked rows; with none ticked, the page's own Keep all and Suggest prices. */
+function bulkBar(its: Item[], redraw: () => void) {
+  const sel = its.filter((i) => picked.has(i.key));
+  if (!sel.length) return null;
+  const set = (d: Item['decision']) => { for (const it of sel) eachCopy(it.key, (i) => (i.decision = d)); picked.clear(); render(); };
+  const unpriced = cloudConfigured ? sel.filter(needsPrice) : [];
+  const bar = el('div', { className: 'bulk-bar' },
+    el('strong', {}, `${plural(sel.length, 'item')} selected`),
+    button(withIcon('check', 'Keep'), () => set('keep'), 'toggle', 'bulk:keep'),
+    button('Not ours', () => set('reject'), 'toggle', 'bulk:reject'),
+    unpriced.length ? button(withIcon('cloud', `Suggest prices (${unpriced.length})`), () => openPrices(unpriced), 'toggle', 'bulk:suggest') : null,
+    button('Clear', () => { picked.clear(); redraw(); }, 'quiet', 'bulk:clear'));
+  bar.setAttribute('role', 'region');
+  bar.setAttribute('aria-label', 'Selected items');
+  return bar;
+}
+
+function itemsTable(its: Item[], showRoom: boolean, redraw: () => void) {
+  const rows = sortRows(its);
+  const allOn = rows.length > 0 && rows.every((i) => picked.has(i.key));
+  const all = el('input', { type: 'checkbox', checked: allOn });
+  all.indeterminate = !allOn && rows.some((i) => picked.has(i.key));
+  all.setAttribute('aria-label', 'Select all items shown');
+  all.dataset.k = 'pick:all';
+  all.addEventListener('change', () => { for (const i of rows) if (all.checked) picked.add(i.key); else picked.delete(i.key); redraw(); });
+  const th = (text: string, col: SortCol | null, cls = '') => {
+    const cell = el('th', { scope: 'col', className: cls });
+    if (!col) return cell.append(text), cell;
+    const on = sortBy?.col === col;
+    cell.setAttribute('aria-sort', on ? (sortBy!.dir === 1 ? 'ascending' : 'descending') : 'none');
+    const b = button(el('span', { className: 'with-icon' }, text, el('span', { className: 'sort-mark', ariaHidden: 'true' }, on ? (sortBy!.dir === 1 ? '▲' : '▼') : '')), () => {
+      // Numbers sort biggest first; a second press reverses, a third goes back to the page's own order.
+      const first = col === 'total' || col === 'count' ? -1 : 1;
+      sortBy = !on ? { col, dir: first } : sortBy!.dir === first ? { col, dir: (-first) as 1 | -1 } : null;
+      redraw();
+    }, 'sort', `sort:${col}`);
+    b.title = `Sort by ${text.toLowerCase()}`;
+    cell.append(b);
+    return cell;
+  };
+  const cols = showRoom ? 8 : 7;
+  const body = el('tbody', {});
+  for (const it of rows) {
+    const name = it.label ?? it.kind;
+    const p = photos.find((x) => it.photoIds.includes(x.id));
+    const pick = el('input', { type: 'checkbox', checked: picked.has(it.key) });
+    pick.setAttribute('aria-label', `Select ${name}`);
+    pick.dataset.k = `pick:${it.key}`;
+    pick.addEventListener('change', () => { if (pick.checked) picked.add(it.key); else picked.delete(it.key); redraw(); });
+    const title = el('strong', { className: 'item-name' }, name);
+    const nameCell = el('div', { className: 'cell-item' }, itemThumb(it),
+      el('div', {}, p ? el('a', { href: `#/photo/${encodeURIComponent(p.id)}`, title: 'Open its photo' }, title) : title, el('span', { className: 'muted' }, evidenceOf(it))));
+    const total = unitPrice(it) !== undefined ? usd(lineTotal(it)) : '';
+    body.append(el('tr', { className: `row ${it.decision}${picked.has(it.key) ? ' picked' : ''}` },
+      el('td', { className: 'c-pick' }, pick),
+      el('th', { scope: 'row', className: 'c-item' }, nameCell),
+      showRoom ? el('td', {}, roomTag(it.room)) : null,
+      el('td', { className: 'num' }, String(it.count)),
+      el('td', {}, el('div', { className: 'item-actions' }, decisionToggle(it, 'Keep', 'keep', name), decisionToggle(it, 'Not ours', 'reject', name))),
+      el('td', { className: 'c-price' }, it.decision === 'keep' ? priceField(it, name) : el('span', { className: 'muted' }, '—')),
+      el('td', { className: 'c-source' }, priceSource(it, name)),
+      el('td', { className: 'num c-total' }, total ? el('strong', {}, total) : null)));
+    // Anything that needs the owner (a suggestion to accept, "Same one?", the copies told apart) sits under its row.
+    const ask = it.unsure?.[0];
+    const extra = [suggestStrip(it, name), objectsOf(it, name), ask ? sameOne(name, ask.a, ask.b) : null].filter((x): x is HTMLElement => x !== null);
+    if (extra.length) body.append(el('tr', { className: `row-more ${it.decision}` }, el('td', {}), attrs(el('td', {}, el('div', { className: 'row-more-inner' }, ...extra)), { colspan: String(cols - 1) })));
+  }
+  const table = el('table', { className: 'items-table' },
+    el('caption', { className: 'visually-hidden' }, 'Items. Column headers sort the list.'),
+    el('thead', {}, el('tr', {}, el('th', { scope: 'col', className: 'c-pick' }, all), th('Item', 'item'), showRoom ? th('Room', 'room') : null, th('Qty', 'count', 'num'), th('Status', 'status'), el('th', { scope: 'col' }, 'Your price'), el('th', { scope: 'col' }, 'Match'), th('Total', 'total', 'num'))),
+    body);
+  return el('div', { className: 'card table-card' }, table);
 }
 
 /** A crop of where something was seen, drawn on this device. */
@@ -1012,10 +1246,23 @@ function sameOne(name: string, a: Seen, b: Seen) {
 }
 
 /** A labelled text field; [onInput] runs on every keystroke without rebuilding the view, so focus stays. */
-function field(label: string, value: string, onInput: (v: string) => void, numeric = false) {
+function field(label: string, value: string, onInput: (v: string) => void, numeric = false, k?: HelpKey) {
   const input = el('input', { value, inputMode: numeric ? 'numeric' : 'text', autocomplete: 'off' });
   input.addEventListener('input', () => onInput(input.value));
-  return el('label', { className: 'field' }, el('span', {}, label), input);
+  if (!k) return el('label', { className: 'field' }, el('span', {}, label), input);
+  // A button can't sit inside a <label>, so the ⓘ field labels its input by id.
+  input.id = `field-${k}`;
+  return el('div', { className: 'field' }, el('div', { className: 'title-row' }, el('label', { htmlFor: input.id }, label), about(k)), input);
+}
+
+/** Puts a "$" before a field's input and shows its digits grouped ("150,000") once the owner leaves it. */
+function moneyField(f: HTMLElement) {
+  const input = f.querySelector('input')!;
+  const box = el('span', { className: 'money wide' }, el('span', { className: 'prefix' }, '$'));
+  input.replaceWith(box);
+  box.append(input);
+  input.addEventListener('change', () => { input.value = groupDigits(input.value); });
+  return f;
 }
 
 function profileView(): View {
@@ -1040,12 +1287,12 @@ function profileView(): View {
     persist();
   };
   const card = el('div', { className: 'policy-card' },
-    el('div', { className: 'pc-top' }, el('div', {}, el('span', {}, 'Policy'), num), el('div', { className: 'pc-limit' }, el('span', {}, 'Limit'), lim)),
+    el('div', { className: 'pc-top' }, el('div', {}, el('span', {}, 'Policy'), num), el('div', { className: 'pc-limit' }, el('span', {}, TERMS.contentsLimit), lim)),
     el('div', { className: 'pc-who' }, initials, el('div', {}, who, ins)));
   return {
     update,
-    node: el('div', { className: 'page narrow' },
-      el('div', { className: 'page-head' }, h1('Profile')),
+    node: el('div', { className: 'page narrow profile-page' },
+      el('div', { className: 'page-head' }, pageTitle('Profile', withIcon('phone', TERMS.keptOnDevice))),
       card,
       el('h2', { className: 'block-title' }, 'Household'),
       el('div', { className: 'card form' },
@@ -1054,10 +1301,9 @@ function profileView(): View {
         field('Policy number', policyNumber, (v) => { policyNumber = v; update(); })),
       el('h2', { className: 'block-title' }, 'Policy'),
       el('div', { className: 'card form' },
-        field('Contents limit (USD)', limit, (v) => { limit = v.replace(/[^0-9]/g, ''); update(); }, true),
-        el('label', { className: 'switch-row', htmlFor: 'ca' }, el('span', {}, 'California total loss'), sw),
-        advance),
-      el('p', { className: 'muted with-icon' }, icon('phone', 16), 'Kept on this device only')),
+        moneyField(field(TERMS.contentsLimit, groupDigits(limit), (v) => { limit = v.replace(/[^0-9]/g, ''); update(); }, true, 'limit')),
+        el('div', { className: 'switch-row' }, el('span', { className: 'title-row' }, el('label', { htmlFor: 'ca' }, 'California total loss'), about('california')), sw),
+        advance)),
   };
 }
 
@@ -1073,6 +1319,7 @@ function settingsView(): View {
   const ledgerRuns = el('strong', {});
   const localRow = el('div', { className: 'kv' }, el('span', { className: 'badge-icon' }, icon('wifi')), el('span', {}, 'Sent to your devices on this Wi-Fi'), ledgerLocal);
   const lines = el('ul', { className: 'ledger-lines' });
+  const sub = el('span', {});
   const notice = el('p', { className: 'notice' }, 'Cloud not configured: pricing is off, everything else runs on this device.');
   const navRow = (name: IconName, text: string, act: () => void, cls = '') => button(el('span', { className: 'nav-row-inner' }, icon(name, 22), el('span', {}, text), icon('chevron', 18)), act, `nav-row ${cls}`, `nav:${text}`);
   const update = () => {
@@ -1089,21 +1336,25 @@ function settingsView(): View {
     ledgerLocal.textContent = bytes(handed.reduce((s, x) => s + x.bytes, 0));
     const all = calls.on_device + calls.in_cloud;
     ledgerRuns.textContent = all ? `${Math.round((100 * calls.on_device) / all)}% · ${calls.on_device} of ${all}` : '—';
-    const ls = [...sent.map((s) => `${s.what} · ${bytes(s.bytes)}${s.tokens ? ` · ${s.tokens.toLocaleString('en-US')} tokens` : ''}`), ...handed.map((h) => `Photos and list to ${h.to}, on this Wi-Fi · ${bytes(h.bytes)}`)];
-    lines.replaceChildren(...(ls.length ? ls.map((l) => el('li', {}, l)) : [el('li', {}, 'No photo has left this device')]));
+    const ls: [string, string][] = [...sent.map((s): [string, string] => [s.what, `${bytes(s.bytes)}${s.tokens ? ` · ${s.tokens.toLocaleString('en-US')} tokens` : ''}${s.cached ? ` (${s.cached.toLocaleString('en-US')} from cache)` : ''}`]), ...handed.map((h): [string, string] => [`Photos and list to ${h.to}, on this Wi-Fi`, bytes(h.bytes)])];
+    lines.replaceChildren(...(ls.length ? ls.map(([what, size]) => el('li', {}, el('span', {}, what), el('span', { className: 'muted' }, size))) : [el('li', { className: 'none' }, 'No photo has left this device')]));
+    const sentBytes = sent.reduce((n, x) => n + x.bytes, 0);
+    sub.textContent = `${modelShort()} · ${sentBytes ? `${bytes(sentBytes)} sent to cloud` : 'Nothing sent to cloud'}`;
   };
   return {
     update,
-    node: el('div', { className: 'page narrow' },
-      el('div', { className: 'page-head' }, h1('Settings')),
-      el('h2', { className: 'block-title' }, 'On-device model'),
+    node: el('div', { className: 'page narrow settings-page' },
+      el('div', { className: 'page-head' }, pageTitle('Settings', sub)),
+      el('div', { className: 'settings-col' },
+      titleWithInfo('On-device model', 'model'),
       el('div', { className: 'card pad stack' }, el('div', { className: 'kv' }, dot, state), dl, bar, notice),
-      el('h2', { className: 'block-title' }, 'Where your data went'),
+      titleWithInfo('Where your data went', 'data'),
       el('div', { className: 'card pad stack' },
         el('div', { className: 'kv' }, el('span', { className: 'badge-icon device' }, icon('phone')), el('span', {}, 'Read on this device'), ledgerDevice),
         el('div', { className: 'kv' }, el('span', { className: 'badge-icon cloud' }, icon('cloud')), el('span', {}, 'Sent to cloud'), ledgerCloud),
         el('div', { className: 'kv' }, el('span', { className: 'badge-icon device' }, icon('check')), el('span', {}, 'AI runs on this device'), ledgerRuns),
-        localRow, lines),
+        localRow, el('h3', { className: 'group-title' }, 'What was sent'), lines)),
+      el('div', { className: 'settings-col' },
       el('h2', { className: 'block-title' }, 'Your list'),
       el('div', { className: 'card list-card' },
         navRow('export', 'Export list', exportList),
@@ -1111,9 +1362,73 @@ function settingsView(): View {
         navRow('wifi', 'Connect a device on this Wi-Fi', () => void openLinkDialog()),
         navRow('share', 'Share list to another device', shareList),
         navRow('import', 'Add a list from another device', () => importInput.click())),
-      el('div', { className: 'card list-card' }, navRow('trash', 'Delete everything from this device', () => void wipe(), 'danger'))),
+      el('div', { className: 'card list-card' }, navRow('trash', 'Delete everything from this device', () => void wipe(), 'danger')))),
   };
 }
+
+// ---------- desktop sidebar (wide screens; phones keep the bottom tabs) ----------
+/** Where you are, every room, and the claim so far: always in view on a wide screen. */
+function renderSide(r: Route) {
+  const v = view();
+  const pr = policyNow();
+  const pending = v.filter((i) => i.decision === 'pending').length;
+  const here = 'tab' in r ? r.tab : r.page === 'items' ? (r.room ? `room:${r.room}` : 'items') : 'photos';
+  const link = (href: string, name: IconName | null, text: string, key: string, count?: number) => {
+    const a = el('a', { href, className: `side-link${name ? '' : ' sub'}` }, name ? icon(name, 20) : '', el('span', { className: 'ellipsis' }, text), count !== undefined ? el('span', { className: 'side-count' }, count.toLocaleString('en-US')) : '');
+    a.dataset.k = `side:${key}`;
+    if (here === key) a.setAttribute('aria-current', 'page');
+    return a;
+  };
+  const rooms = ROOMS.filter((rm) => v.some((i) => i.room === rm) || photos.some((p) => p.room === rm));
+  const status = el('a', { href: '#/settings', className: `side-model ${model}` }, el('span', { className: 'dot' }), modelShort());
+  status.setAttribute('aria-label', `${modelText()}. Settings`);
+  const memory = button(withIcon('pen', 'From memory'), openSay, 'side-action', 'side:memory');
+  memory.setAttribute('aria-keyshortcuts', 'N');
+  memory.title = 'Add from memory (N)';
+  const add = button(withIcon('camera', 'Add photos'), pickPhotos, 'side-action', 'side:add');
+  add.title = 'Add photos and videos, or drop them anywhere';
+  const exp = button(withIcon('export', 'Export list'), exportList, 'primary wide', 'side:export');
+  const kept = v.filter((i) => i.decision !== 'reject').length;
+  const k = (document.activeElement as HTMLElement | null)?.dataset?.k;
+  $('side').replaceChildren(
+    el('div', { className: 'side-top' }, el('a', { href: '#/', className: 'side-brand' }, 'Afterlist'), status),
+    el('div', { className: 'side-actions' }, add, memory),
+    attrs(el('nav', { className: 'side-nav' },
+      link('#/', 'home', 'Home', 'home'),
+      link('#/photos', 'photos', 'Photos', 'photos', photos.length),
+      link('#/items', 'list', 'All items', 'items', kept),
+      ...(rooms.length ? [attrs(el('div', { className: 'side-rooms' }, ...rooms.map((rm) => link(`#/items/${encodeURIComponent(rm)}`, null, cap(rm), `room:${rm}`, v.filter((i) => i.room === rm && i.decision !== 'reject').length))), { role: 'group', 'aria-label': 'Rooms' })] : []),
+      link('#/profile', 'person', 'Profile', 'profile'),
+      link('#/settings', 'settings', 'Settings', 'settings')), { 'aria-label': 'Sections' }),
+    attrs(el('section', { className: 'side-claim' },
+      el('h2', { id: 'side-claim-title', className: 'group-title' }, 'Your claim'),
+      el('div', { className: 'side-kv' }, el('span', {}, TERMS.listed), el('strong', {}, usd(pr.listed))),
+      el('div', { className: 'side-kv muted' }, el('span', {}, TERMS.contentsLimit), el('span', {}, usd(Number(limit) || 0))),
+      pending ? el('a', { href: '#/items', className: 'side-review' }, el('span', { className: 'badge' }, String(pending)), `${plural(pending, 'item')} to review`) : null,
+      exp), { 'aria-labelledby': 'side-claim-title' }));
+  if (k?.startsWith('side:')) document.querySelector<HTMLElement>(`[data-k="${CSS.escape(k)}"]`)?.focus({ preventScroll: true });
+}
+wide.addEventListener('change', () => { mounted = ''; render(); });
+
+// ---------- keyboard: "/" search, "N" from memory, Esc closes the photo panel ----------
+let focusSearch = false;
+/** An open ⓘ popover takes Escape for itself. Older browsers without popovers have none open. */
+const popoverOpen = () => { try { return !!document.querySelector(':popover-open'); } catch { return false; } };
+document.addEventListener('keydown', (e) => {
+  if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || document.querySelector('dialog[open]') || popoverOpen()) return;
+  const t = e.target instanceof Element ? e.target : document.body;
+  if (e.key === 'Escape' && wide.matches && location.hash.startsWith('#/photo/')) { location.hash = '#/photos'; return; }
+  if (t.closest('input, textarea, select, [contenteditable]')) return;
+  if (e.key === '/') {
+    e.preventDefault();
+    const s = $('view').querySelector<HTMLInputElement>('input[type=search]');
+    if (s) s.focus();
+    else { focusSearch = true; location.hash = '#/items'; }
+  } else if (e.key === 'n' || e.key === 'N') {
+    e.preventDefault();
+    openSay();
+  }
+});
 
 // ---------- routing and render ----------
 type Route = { tab: 'home' | 'photos' | 'profile' | 'settings' } | { page: 'items'; room?: Room } | { page: 'photo'; id: string };
@@ -1144,9 +1459,11 @@ function render() {
     if ('tab' in r && a.dataset.tab === r.tab) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
+  renderSide(r);
   // Form views (Profile, Settings) are built once and then only updated, so typing never loses focus.
   if (key === mounted && mountedUpdate) return mountedUpdate();
   const routeChanged = key !== mounted;
+  const mountedBefore = mounted;
   // Rebuilding the other views keeps focus on the same control and the rooms strip where it was.
   const focusKey = (document.activeElement as HTMLElement | null)?.dataset?.k;
   const scrolls = [...document.querySelectorAll<HTMLElement>('[data-keep-scroll]')].map((e) => [e.dataset.keepScroll, e.scrollLeft] as const);
@@ -1156,14 +1473,18 @@ function render() {
   $('view').replaceChildren(v.node);
   v.update?.();
   if (routeChanged) {
-    window.scrollTo(0, 0);
-    if (navigated) $('view').querySelector<HTMLElement>('h1')?.focus({ preventScroll: true });
+    // Opening or switching the photo panel beside the grid keeps the grid where it was.
+    const inPhotos = (k: string) => /^#\/photos?(\/|$)/.test(k);
+    const keepPlace = wide.matches && inPhotos(key) && inPhotos(mountedBefore || '#/');
+    if (!keepPlace) window.scrollTo(0, 0);
+    if (navigated) ($('view').querySelector<HTMLElement>('.panel h2') ?? $('view').querySelector<HTMLElement>('h1'))?.focus({ preventScroll: true });
   } else {
     for (const [k, x] of scrolls) { const e = document.querySelector<HTMLElement>(`[data-keep-scroll="${k}"]`); if (e) e.scrollLeft = x; }
     const f = focusKey ? [...document.querySelectorAll<HTMLElement>('[data-k]')].find((e) => e.dataset.k === focusKey) : undefined;
     f?.focus({ preventScroll: true });
     if (f instanceof HTMLInputElement && f.type === 'search') f.setSelectionRange(f.value.length, f.value.length);
   }
+  if (focusSearch) { focusSearch = false; $('view').querySelector<HTMLInputElement>('input[type=search]')?.focus(); }
 }
 
 // ---------- persistence ----------
@@ -1180,6 +1501,7 @@ function persist() {
       seq,
       photos: photos.map((p) => ({ ...p, url: '', status: p.status === 'scanning' ? 'waiting' : p.status })),
       jpegs: [...base64ById],
+      scans: scanCache,
       items,
       shared,
       sent,
@@ -1197,12 +1519,13 @@ function persist() {
   }, 400);
 }
 
-interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; items: Item[]; shared?: Item[]; sent: typeof sent; calls?: typeof calls; handed?: typeof handed; name?: string; roomSetByUser: string[]; answers?: Record<string, boolean>; limit: string; ca: boolean; household?: string; insurer?: string; policyNumber?: string }
+interface Saved { seq: number; photos: Photo[]; jpegs: [string, string][]; scans?: ScanCache; items: Item[]; shared?: Item[]; sent: typeof sent; calls?: typeof calls; handed?: typeof handed; name?: string; roomSetByUser: string[]; answers?: Record<string, boolean>; limit: string; ca: boolean; household?: string; insurer?: string; policyNumber?: string }
 async function restore() {
   const st = await load<Saved>('v1');
   if (st) {
     seq = st.seq ?? 0;
     for (const [id, b64] of st.jpegs ?? []) base64ById.set(id, b64);
+    scanCache = st.scans ?? {};
     photos = (st.photos ?? []).map((p) => ({ ...p, url: base64ById.has(p.id) ? `data:image/jpeg;base64,${base64ById.get(p.id)}` : '' }));
     items = st.items ?? [];
     shared = st.shared ?? [];

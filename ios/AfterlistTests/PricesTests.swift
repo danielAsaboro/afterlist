@@ -43,8 +43,17 @@ private let list = [
     let p = Prices.prompt(["sofa (living room)", "lamp (living room)"])
     #expect(p.contains("1. sofa (living room)\n2. lamp (living room)"))
     #expect(p.contains(#""n":number,"make":string,"model":string,"usd":number,"url":string,"why":string"#))
-    #expect(p.hasPrefix("The owner of a home lost in a fire, flood or burglary must list these belongings"))
+    #expect(p.hasPrefix("The owner of a home lost in a fire, flood or burglary must list belongings"))
 }
+
+@Test func instructionsIdenticalAcrossBatchesItemsLast() {
+    let a = Prices.prompt(["sofa (living room)"]), b = Prices.prompt(["kettle (kitchen)", "toaster (kitchen)"])
+    #expect(b.hasPrefix(String(a[..<a.range(of: "Items:")!.lowerBound])))
+    #expect(a.hasSuffix("1. sofa (living room)"))
+    // Same text as the web and Android.
+    #expect(p0 == "The owner of a home lost in a fire, flood or burglary must list belongings on a home insurance contents claim. Each numbered line at the end is one item and the room it was in.\nFor each item, find a typical new replacement product for sale today. Search shops and makers' catalogues.\nReply with only this JSON, no prose:\n{\"items\":[{\"n\":number,\"make\":string,\"model\":string,\"usd\":number,\"url\":string,\"why\":string}]}\nOne entry per item, n is the item's line number. usd is the price of a new one today in the United States. url is the product page you found. why says in under 12 words why it is a fair replacement. Leave an item out if you found nothing.\n\nItems:\n1. x")
+}
+private let p0 = Prices.prompt(["x"])
 
 @Test func mapsEntriesToLinesAroundProse() {
     let r = Prices.parse("Here:\n```json\n{\"items\":[{\"n\":2,\"make\":\"IKEA\",\"model\":\"HEKTAR\",\"usd\":49.6,\"url\":\"https://ikea.example/h\",\"why\":\"Floor lamp\"},{\"n\":1,\"make\":\"IKEA\",\"model\":\"KIVIK\",\"usd\":899,\"url\":\"https://ikea.example/k\",\"why\":\"Sofa\"}]}\n```", count: 2)

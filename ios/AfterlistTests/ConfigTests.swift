@@ -39,3 +39,10 @@ import Testing
         #expect(r.summary == "75% · 3 of 4")
     }
 }
+
+@Test func gemini3AndLaterTakeAThinkingLevel() {
+    #expect(Config.takesThinkingLevel("gemini-3.5-flash-lite"))
+    #expect(Config.takesThinkingLevel("gemini-3-flash-preview"))
+    #expect(!Config.takesThinkingLevel("gemini-2.5-flash"))
+    #expect(!Config.takesThinkingLevel("gemini-1.5-pro"))
+}

@@ -197,7 +197,6 @@ final class LinkSession {
     private func announce(_ s: String) { UIAccessibility.post(notification: .announcement, argument: s) }
 }
 
-func plural(_ n: Int, _ w: String) -> String { "\(n) \(w)\(n == 1 ? "" : "s")" }
 
 // MARK: - screen
 
@@ -212,10 +211,7 @@ struct LinkView: View {
                 if let s = session { content(s).padding(20) }
             }
             .scrollDismissesKeyboard(.interactively)
-            .background(Pal.page)
-            .navigationTitle("Connect a device on this Wi-Fi")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { session?.cleanup(); dismiss() } } }
+            .sheetChrome("Connect a device") { session?.cleanup(); dismiss() }
         }
         .onAppear { if session == nil { session = LinkSession(model: model) } }
         .onDisappear { session?.cleanup() }

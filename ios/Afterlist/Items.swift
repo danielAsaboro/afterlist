@@ -16,10 +16,25 @@ struct ItemsView: View {
         let pending = its.filter { $0.decision == .pending }
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
-                SearchField(count: its.count).padding(.bottom, 4)
+                if !inRoom.isEmpty {
+                    PageSummary(text: listSummary(inRoom.count, inRoom.filter { $0.decision == .pending }.count, inRoom.filter { $0.decision == .keep }.reduce(0) { $0 + $1.lineTotal }))
+                }
+                // A room's own photos under its title: the proof behind its items.
+                let roomPhotos = room.map { r in model.photos.filter { $0.room == r } } ?? []
+                if !roomPhotos.isEmpty {
+                    GroupLabel(title: "Photos", aside: plural(roomPhotos.count, "photo"))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(roomPhotos) { p in
+                                NavigationLink(value: Route.photo(p.id)) { Thumb(id: p.id, size: 88, radius: 14) }
+                                    .accessibilityLabel("Photo: \(photoTitle(p))")
+                            }
+                        }
+                    }
+                    .padding(.bottom, 4)
+                }
+                if !inRoom.isEmpty { SearchField(count: its.count).padding(.bottom, 4) }
                 HStack {
-                    Text("\(plural(its.count, "item")) · \(its.filter { $0.decision == .keep }.count) kept").font(.subheadline).foregroundStyle(Pal.ink2)
-                    Spacer()
                     if !pending.isEmpty {
                         Button("Keep all") { for it in pending { model.update(it.key) { $0.decision = .keep } } }.buttonStyle(SoftPill())
                     }
@@ -31,11 +46,10 @@ struct ItemsView: View {
                         .accessibilityHint("Shows the words that will be sent first")
                 }
                 if inRoom.isEmpty {
-                    VStack(spacing: 16) {
-                        Text("Nothing listed yet").font(.headline)
-                        Button { nav.adding = true } label: { Label("Add from memory", systemImage: "pencil") }.buttonStyle(DarkPill(wide: true))
+                    EmptyState(icon: "list.bullet", title: room.map { "Nothing in the \($0.rawValue) yet" } ?? "Nothing listed yet", line: "Add photos of the room, or type what was in it.") {
+                        AddPhotos { Label("Add photos", systemImage: "camera") }.buttonStyle(DarkPill(wide: true))
+                        Button { nav.adding = true } label: { Label("Add from memory", systemImage: "pencil") }.buttonStyle(SoftPill(wide: true))
                     }
-                    .padding(24).frame(maxWidth: .infinity).card(28)
                 }
                 if searching {
                     ForEach(its) { it in ItemCard(item: it, showRoom: true) { pricing = it }.id("found:\(it.key)") }
@@ -44,7 +58,7 @@ struct ItemsView: View {
                     ForEach(room.map { [$0] } ?? Room.allCases, id: \.self) { r in
                         let group = its.filter { $0.room == r }
                         if !group.isEmpty {
-                            if room == nil { Text(r.title).font(.subheadline.weight(.semibold)).foregroundStyle(Pal.ink2).padding(.top, 8) }
+                            if room == nil { GroupLabel(title: r.title, aside: listSummary(group.count, group.filter { $0.decision == .pending }.count, group.filter { $0.decision == .keep }.reduce(0) { $0 + $1.lineTotal })) }
                             ForEach(group) { it in ItemCard(item: it) { pricing = it } }
                         }
                     }
@@ -106,9 +120,8 @@ struct SuggestPricesSheet: View {
                 }
                 .padding(20)
             }
-            .navigationTitle("Suggest prices from the web")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(done ? "Done" : "Close") { dismiss() }.disabled(sending) } }
+            .sheetChrome("Suggest prices", close: done ? "Done" : "Close", busy: sending) { dismiss() }
+            .presentationDetents([.medium, .large])
         }
         .interactiveDismissDisabled(sending)
     }
@@ -129,6 +142,7 @@ struct SuggestStrip: View {
                     SourceTag(source: s.source)
                     Text("Suggestion").font(.caption2.bold()).padding(.horizontal, 8).padding(.vertical, 2)
                         .overlay(Capsule().stroke(Pal.rule, style: StrokeStyle(lineWidth: 1, dash: [3]))).foregroundStyle(Pal.ink2)
+                    InfoButton(key: .suggestion).foregroundStyle(Pal.ink2)
                     let name = s.name.isEmpty ? item.name : s.name
                     if let u = URL(string: s.url), u.scheme?.hasPrefix("http") == true {
                         Link(name, destination: u).font(.footnote.bold()).underline().foregroundStyle(Pal.ink).lineLimit(1)
@@ -147,6 +161,7 @@ struct SuggestStrip: View {
                     Button("Skip") { model.skipSuggestion(item.key) }.buttonStyle(SoftPill())
                         .accessibilityLabel("Skip the suggested price for \(item.name)")
                 }
+                SearchSuggestion(html: model.suggestHtml[item.key])
             } else {
                 if let e = item.suggestError { Text("No price yet: \(e)").font(.footnote).foregroundStyle(.red) }
                 Text("Only these words leave your iPhone: “\(words)”").font(.footnote)
@@ -173,7 +188,8 @@ struct ItemCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .top, spacing: 12) {
+                ItemThumb(item: item)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.count > 1 ? "\(cap(item.name)) ×\(item.count)" : cap(item.name)).font(.headline)
                     Text(showRoom ? "\(item.room.title) · \(evidence)" : evidence).font(.footnote).foregroundStyle(Pal.ink2)
@@ -195,11 +211,13 @@ struct ItemCard: View {
                 HStack(spacing: 8) {
                     HStack(spacing: 2) {
                         Text("$").foregroundStyle(Pal.ink2)
-                        TextField("0", text: $manual).keyboardType(.numberPad).accessibilityLabel("Your price for \(item.name)")
+                        TextField(item.price.map { groupDigits(String(Int($0.usd))) } ?? "0", text: $manual).keyboardType(.numberPad).accessibilityLabel("Your price for \(item.name)")
                     }
                     .padding(.horizontal, 14).frame(width: 130, height: 48)
                     .background(Pal.soft, in: .rect(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).stroke(Pal.rule))
                     .onChange(of: manual) { _, v in
+                        let g = groupDigits(v)
+                        if g != v { manual = g; return }
                         let n = Double(v.filter(\.isNumber))
                         model.update(item.key) { $0.manualUsd = (n ?? 0) > 0 ? n : nil }
                     }
@@ -212,14 +230,14 @@ struct ItemCard: View {
             if let p = item.price {
                 HStack(spacing: 6) {
                     SourceTag(source: p.source)
-                    if let m = p.match { MatchTag(match: m) }
+                    if let m = p.match { MatchTag(match: m); InfoButton(key: .match).foregroundStyle(Pal.ink2) }
                     let name = [p.make, p.model].filter { !$0.isEmpty }.joined(separator: " ")
                     if let u = URL(string: p.url ?? p.sources.first?.uri ?? ""), u.scheme?.hasPrefix("http") == true {
-                        Link(name.isEmpty ? item.name : name, destination: u).font(.caption.bold()).foregroundStyle(Pal.cloud).lineLimit(1)
+                        Link(name.isEmpty ? item.name : name, destination: u).font(.caption.bold()).foregroundStyle(Pal.ink).underline().lineLimit(1)
                     } else {
                         Text(name.isEmpty ? item.name : name).font(.caption.bold()).lineLimit(1)
                     }
-                    Text(usd(p.usd)).font(.caption).foregroundStyle(Pal.ink2)
+                    if item.manualUsd != nil { Text(usd(p.usd)).font(.caption).foregroundStyle(Pal.ink2) }
                 }
             }
             if let objects = item.objects, objects.count > 1 || !(item.unsure ?? []).isEmpty {
@@ -248,9 +266,9 @@ struct ItemCard: View {
         .padding(16)
         .card()
         .opacity(item.decision == .reject ? 0.55 : 1)
-        .onAppear { manual = item.manualUsd.map { String(Int($0)) } ?? "" }
+        .onAppear { manual = item.manualUsd.map { groupDigits(String(Int($0))) } ?? "" }
         // Edit on a suggestion fills the owner's own field.
-        .onChange(of: item.manualUsd) { _, v in let t = v.map { String(Int($0)) } ?? ""; if t != manual { manual = t } }
+        .onChange(of: item.manualUsd) { _, v in let t = v.map { groupDigits(String(Int($0))) } ?? ""; if t != manual { manual = t } }
     }
 
     private var evidence: String {
@@ -263,6 +281,19 @@ struct ItemCard: View {
 }
 
 func cap(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
+
+/// The item's own picture: where it was seen (a crop), else its first photo, else a pen for an item from memory.
+struct ItemThumb: View {
+    let item: Item
+    var body: some View {
+        if let s = item.objects?.first?.first { SeenThumb(seen: s, label: "").accessibilityHidden(true) }
+        else if let id = item.photoIds.first { Thumb(id: id, size: 56, radius: 14) }
+        else {
+            Image(systemName: item.origin == .spoken ? "pencil" : "list.bullet").foregroundStyle(Pal.ink2)
+                .frame(width: 56, height: 56).background(Pal.soft, in: .rect(cornerRadius: 14)).accessibilityHidden(true)
+        }
+    }
+}
 
 /// A crop of where something was seen, cut on the iPhone.
 struct SeenThumb: View {
@@ -296,38 +327,98 @@ struct MatchTag: View {
     }
 }
 
-/// Add an item from memory: typed words become fields (on this iPhone first; only these words may go to the cloud).
+/// Add an item from memory in two steps: the words become fields to check and correct, then the item is added.
+/// Read by Apple's on-device model if there is one, else by fixed rules on this iPhone. Only on "Tidy with cloud AI",
+/// after the owner has seen them, do the words go to the cloud.
 struct AddLineSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var line = ""
     @State private var error: String?
     @State private var working = false
+    @State private var read: Cloud.ReadLine?
+    @State private var readFor = ""
+    @State private var name = ""
+    @State private var room = Room.other
+    @State private var count = "1"
+    @State private var price = ""
     @FocusState private var focused: Bool
+    private var trimmed: String { line.trimmingCharacters(in: .whitespaces) }
+    private var current: Cloud.ReadLine? { readFor == trimmed ? read : nil }
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("What you owned").font(.title2.weight(.semibold))
-            TextField("Mum’s Yamaha upright piano, living room", text: $line)
-                .focused($focused).submitLabel(.done).onSubmit(add)
-                .padding(.horizontal, 16).frame(minHeight: 52)
-                .background(Pal.soft, in: .rect(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).stroke(focused ? Pal.ink : Pal.rule))
-            if let error { Text(error).font(.footnote).foregroundStyle(Pal.failed) }
-            Button { add() } label: { Label(working ? "Adding…" : "Add to list", systemImage: "plus") }
-                .buttonStyle(DarkPill(wide: true))
-                .disabled(working || line.trimmingCharacters(in: .whitespaces).isEmpty)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("What you owned").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("Close") { dismiss() }.fontWeight(.semibold).tint(Pal.ink).frame(minHeight: 44)
+                }
+                TextField("Mum’s Yamaha upright piano, living room", text: $line)
+                    .focused($focused).submitLabel(.done).onSubmit(go)
+                    .padding(.horizontal, 16).frame(minHeight: 52)
+                    .background(Pal.soft, in: .rect(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).stroke(focused ? Pal.ink : Pal.rule))
+                if let r = current {
+                    HStack(spacing: 6) {
+                        if let s = r.source { SourceTag(source: s) } else { Tag(text: "As typed · no AI") }
+                        Text("Check and correct, then add.").font(.footnote).foregroundStyle(Pal.ink2)
+                    }
+                    Field(label: "Name", text: $name)
+                    Picker("Room", selection: $room) { ForEach(Room.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) } }
+                        .pickerStyle(.menu).tint(Pal.ink)
+                    HStack(spacing: 12) {
+                        Field(label: "How many", text: $count, numeric: true)
+                        Field(label: "Price each ($)", text: $price, placeholder: "Optional", numeric: true)
+                    }
+                    if r.source == nil && Cloud.configured {
+                        Text("No on-device AI here. To let cloud AI tidy it, only your words are sent: “\(trimmed)”").font(.footnote).foregroundStyle(Pal.ink2)
+                        Button("Tidy with cloud AI", action: tidy).buttonStyle(SoftPill(wide: true)).disabled(working)
+                    }
+                }
+                if let error { Text(error).font(.footnote).foregroundStyle(Pal.failed) }
+                Button { go() } label: { Label(working ? "Reading…" : "Add to list", systemImage: "plus") }
+                    .buttonStyle(DarkPill(wide: true))
+                    .disabled(working || trimmed.isEmpty)
+            }
+            .padding(20)
         }
-        .padding(20)
-        .presentationDetents([.height(300)])
+        .presentationDetents(current == nil ? [.height(300)] : [.large])
         .presentationBackground(Pal.card)
+        .presentationDragIndicator(.visible)
         .onAppear { focused = true }
     }
-    private func add() {
-        let l = line.trimmingCharacters(in: .whitespaces)
+    private func show(_ r: Cloud.ReadLine) {
+        read = r; readFor = trimmed
+        name = r.fields.name; room = r.fields.room; count = String(r.fields.count)
+        price = r.fields.usd.map { $0.rounded() == $0 ? String(Int($0)) : String($0) } ?? ""
+    }
+    private func go() {
+        let l = trimmed
         guard !l.isEmpty, !working else { return }
+        error = nil
+        if let r = current {
+            var f = r.fields
+            let n = name.trimmingCharacters(in: .whitespaces)
+            f.name = n.isEmpty ? f.name : n
+            f.room = room
+            f.count = min(50, max(1, Int(count) ?? 1))
+            f.usd = Double(price.filter { $0.isNumber || $0 == "." }).flatMap { $0 > 0 ? $0 : nil }
+            model.addSpoken(f)
+            dismiss()
+            return
+        }
+        working = true
+        Task { show(await model.readLine(l)); working = false }
+    }
+    private func tidy() {
+        let l = trimmed, usd = current?.fields.usd
         error = nil; working = true
         Task {
             defer { working = false }
-            do { try await model.addSpoken(l); dismiss() } catch { self.error = error.localizedDescription }
+            do {
+                var t = try await model.tidyLine(l)
+                if t.fields.usd == nil { t.fields.usd = usd }
+                show(t)
+            } catch { self.error = Cloud.friendly(error) }
         }
     }
 }
@@ -384,7 +475,7 @@ struct PriceSheet: View {
                     HStack(alignment: .top, spacing: 16) {
                         VStack(spacing: 4) {
                             if let c = crop { Image(uiImage: c).resizable().scaledToFit().frame(width: 110, height: 110).background(Pal.soft).clipShape(.rect(cornerRadius: 12)) }
-                            Text("Only this leaves your iPhone").font(.caption.bold()).foregroundStyle(Pal.cloud)
+                            Text("Only this leaves your iPhone").font(.caption.bold()).foregroundStyle(Pal.ink2)
                         }
                         VStack(alignment: .leading, spacing: 8) {
                             if !printed.isEmpty {
@@ -418,15 +509,13 @@ struct PriceSheet: View {
                             .padding(12)
                             .background(Pal.soft, in: .rect(cornerRadius: 18))
                         }
+                        SearchSuggestion(html: r.searchHtml)
                         HStack { Spacer(); Button("None of these") { dismiss() }.foregroundStyle(Pal.ink2) }
                     }
                 }
                 .padding()
             }
-            .background(Pal.card)
-            .navigationTitle(cap(item.name))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Close") { dismiss() } }
+            .sheetChrome(cap(item.name)) { dismiss() }
             .task { readPrinted() }
         }
     }

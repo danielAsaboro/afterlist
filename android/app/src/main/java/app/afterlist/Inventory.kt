@@ -22,6 +22,10 @@ data class Photo(
     val found: List<Found> = emptyList(),
     /** Object boxes with embeddings from the on-device detector. Never leave the device. */
     val sightings: List<Sighting> = emptyList(),
+    /** SHA-256 of the original file, computed on this phone ([Intake]); a video's frames share it. */
+    val hash: String? = null,
+    /** Which frame of a video this is, from 0. */
+    val frame: Int? = null,
 )
 
 data class Link(val title: String, val uri: String)

@@ -23,9 +23,9 @@ import androidx.compose.ui.unit.sp
 @Composable
 fun ProfileScreen(vm: AppViewModel) {
     val pr = vm.policyResult()
-    var limitText by remember { mutableStateOf(vm.limit.toLong().toString()) }
+    var limitText by remember { mutableStateOf(groupDigits(vm.limit.toLong().toString())) }
     Column(Modifier.fillMaxSize().statusBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        ScreenTitle("Profile")
+        PageTitle("Profile", Terms.KEPT_ON_DEVICE)
         PolicyCard(vm)
         SectionLabel("Household", Modifier.padding(top = 12.dp))
         Soft(Modifier.fillMaxWidth()) {
@@ -38,9 +38,14 @@ fun ProfileScreen(vm: AppViewModel) {
         SectionLabel("Policy", Modifier.padding(top = 12.dp))
         Soft(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Field(limitText, { limitText = it.filter(Char::isDigit); vm.limit = limitText.toDoubleOrNull() ?: 0.0; vm.save() }, "Contents limit (USD)", number = true)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("California total loss", fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    Field(limitText, { limitText = groupDigits(it); vm.limit = it.filter(Char::isDigit).toDoubleOrNull() ?: 0.0; vm.save() }, Terms.CONTENTS_LIMIT, number = true, prefix = "$", modifier = Modifier.weight(1f))
+                    InfoButton(HelpKey.LIMIT)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("California total loss", fontSize = 16.sp)
+                    InfoButton(HelpKey.CALIFORNIA)
+                    Spacer(Modifier.weight(1f))
                     Switch(vm.californiaTotalLoss, { vm.californiaTotalLoss = it; vm.save() },
                         colors = SwitchDefaults.colors(checkedTrackColor = pal.ink, checkedThumbColor = pal.card, uncheckedTrackColor = pal.soft, uncheckedBorderColor = pal.rule, uncheckedThumbColor = pal.ink2))
                 }
@@ -49,11 +54,6 @@ fun ProfileScreen(vm: AppViewModel) {
                     Text(usd(pr.advance), fontWeight = FontWeight.SemiBold)
                 }
             }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp)) {
-            Icon(Ic.Phone, null, tint = pal.ink2, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("Kept on this phone only", fontSize = 13.sp, color = pal.ink2)
         }
     }
 }
@@ -69,7 +69,7 @@ private fun PolicyCard(vm: AppViewModel) {
             Text(vm.policyNumber.ifBlank { "—" }, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Column(Modifier.align(Alignment.TopEnd).padding(20.dp), horizontalAlignment = Alignment.End) {
-            Text("Limit", color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+            Text(Terms.CONTENTS_LIMIT, color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
             Text(usd(vm.limit), color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         }
         Row(Modifier.align(Alignment.BottomStart).padding(20.dp), verticalAlignment = Alignment.CenterVertically) {

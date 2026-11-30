@@ -43,7 +43,14 @@ class PricesTest {
         assert(p.contains("1. sofa (living room)\n2. lamp (living room)"))
         assert(p.contains("\"n\":number,\"make\":string,\"model\":string,\"usd\":number,\"url\":string,\"why\":string"))
         // Same prompt text as the web.
-        assert(p.startsWith("The owner of a home lost in a fire, flood or burglary must list these belongings"))
+        assert(p.startsWith("The owner of a home lost in a fire, flood or burglary must list belongings"))
+    }
+
+    @Test fun instructionsAreIdenticalAcrossBatchesAndItemsComeLast() {
+        val a = pricePrompt(listOf("sofa (living room)"))
+        val b = pricePrompt(listOf("kettle (kitchen)", "toaster (kitchen)"))
+        assert(b.startsWith(a.substring(0, a.indexOf("Items:"))))
+        assert(a.endsWith("1. sofa (living room)"))
     }
 
     @Test fun mapsEntriesToLinesAroundProse() {

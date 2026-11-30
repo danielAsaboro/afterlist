@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -18,8 +19,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-/** One cloud call: what went, its bytes, and the tokens the cloud reported for it (0 in older saves). */
-data class Sent(val what: String, val bytes: Int, val tokens: Int = 0)
+/**
+ * One cloud call: what went, its bytes, and the tokens the cloud reported for it (0 in older saves). [cached] is the part of
+ * the prompt Gemini says it served from its implicit cache (usageMetadata.cachedContentTokenCount), 0 when none.
+ */
+data class Sent(val what: String, val bytes: Int, val tokens: Int = 0, val cached: Int = 0)
 
 /** Every model call, by where the SDK says it ran. */
 data class Runs(val onDevice: Int = 0, val inCloud: Int = 0) {
@@ -41,6 +45,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var modelState by mutableStateOf("Checking on-device model…"); private set
     var deviceReady by mutableStateOf(false); private set
     var canDownload by mutableStateOf(false); private set
+    /** The on-device model's own name from the SDK (getModelName), shown in Settings; null when unknown. */
+    var modelName by mutableStateOf<String?>(null); private set
+    private val prefs = app.getSharedPreferences("afterlist", android.content.Context.MODE_PRIVATE)
+    /** Settings opt-in: Gemini Nano 4 (PREVIEW_FAST). Off by default; kept on this phone. */
+    val fastModel get() = Ai.fastModel
     var busy by mutableStateOf(false); private set
     /** True only when this phone has no on-device model at all (not merely one still to download). */
     var noDeviceModel by mutableStateOf(false); private set
@@ -65,6 +74,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         Ai.init(app)
+        Ai.useFastModel(prefs.getBoolean("fastModel", false))
         restore()
         Ai.onRan = { s -> runs = if (s == Source.ON_DEVICE) runs.copy(onDevice = runs.onDevice + 1) else runs.copy(inCloud = runs.inCloud + 1); save() }
         refreshModel()
@@ -78,6 +88,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (deviceReady && !warmed) { warmed = true; launch { runCatching { Ai.warmUp() } } }
         canDownload = s == OnDeviceModelStatus.DOWNLOADABLE
         noDeviceModel = s != OnDeviceModelStatus.AVAILABLE && s != OnDeviceModelStatus.DOWNLOADABLE && s != OnDeviceModelStatus.DOWNLOADING
+        modelName = if (s == OnDeviceModelStatus.AVAILABLE) Ai.modelName() else null
         modelState = when (s) {
             OnDeviceModelStatus.AVAILABLE -> "On-device model ready"
             OnDeviceModelStatus.DOWNLOADABLE -> "On-device model not downloaded"
@@ -87,27 +98,81 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         pump()
     }
 
+    /**
+     * Switches every on-device call between the stable model and Gemini Nano 4 (preview), then re-checks: a phone without
+     * the preview model says so in the status line and the owner can switch back. Nothing is downloaded until they tap Download.
+     */
+    fun setFastModel(on: Boolean) {
+        prefs.edit().putBoolean("fastModel", on).apply()
+        Ai.useFastModel(on)
+        warmed = false
+        modelState = "Checking on-device model…"
+        refreshModel()
+    }
+
     fun download() = viewModelScope.launch {
         modelState = "Downloading on-device model…"; canDownload = false
         runCatching { Ai.download()?.collect { } }
         refreshModel()
     }
 
+    /** What the last add did, in plain words ("Already added: kitchen-1.jpg."); shown and announced politely. */
+    var notice by mutableStateOf(""); private set
+    /** Earlier scans by file hash ([Intake]): a file added again gets its result back without a model call. */
+    private var scanCache = mapOf<String, Intake.CachedScan>()
+
+    private data class Picked(val uri: Uri, val name: String, val video: Boolean, val hash: String)
+
+    private fun displayName(uri: Uri): String = runCatching {
+        getApplication<Application>().contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    }.getOrNull() ?: uri.lastPathSegment ?: "Photo"
+
     fun add(uris: List<Uri>) = viewModelScope.launch {
         busy = true
         val before = photos.map { it.id }.toSet()
+        val cr = getApplication<Application>().contentResolver
+        // Each file is hashed once, from its original bytes and on this phone, before any downscaling.
+        // No hash (unreadable stream) only means it can't be recognised as a duplicate.
+        val picked = withContext(Dispatchers.IO) {
+            uris.map { uri -> Picked(uri, displayName(uri), (cr.getType(uri) ?: "").startsWith("video/"), runCatching { cr.openInputStream(uri)!!.use(Intake::sha256Hex) }.getOrDefault("")) }
+        }
+        val plan = Intake.planAdd(picked.filter { it.hash.isNotEmpty() }, { it.hash }, photos)
+        // A file whose earlier copy only failed is read again from scratch.
+        synchronized(this@AppViewModel) {
+            photos = photos.filter { it.id !in plan.replace }.map { if (it.id in plan.retry) it.copy(status = "waiting", error = null) else it }
+        }
+        var reused = 0
         withContext(Dispatchers.IO) {
-            val cr = getApplication<Application>().contentResolver
-            for (uri in uris) {
-                val type = cr.getType(uri) ?: ""
-                if (type.startsWith("video/")) frames(uri).forEachIndexed { i, b -> store(b, "Video frame ${i + 1}") }
-                else cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }?.let { store(it, uri.lastPathSegment ?: "Photo") }
+            plan.replace.forEach { imageFile(it).delete() }
+            for (f in plan.add + picked.filter { it.hash.isEmpty() }) {
+                val hash = f.hash.ifEmpty { null }
+                if (f.video) frames(f.uri).forEachIndexed { i, b -> if (store(b, "${f.name} · frame ${i + 1}", hash, i)) reused++ }
+                else cr.openInputStream(f.uri)?.use { BitmapFactory.decodeStream(it) }?.let { if (store(it, f.name, hash, null)) reused++ }
             }
         }
         busy = false
+        val n = uris.size - plan.dupes.size
+        notice = listOf(
+            if (n > 0) "Added ${plural(n, "file")}." else "",
+            if (reused > 0) "${plural(reused, "photo")} already read before, not read again." else "",
+            Intake.alreadyAdded(plan.dupes.map { it.name }),
+            if (plan.retry.isNotEmpty()) "Reading ${plural(plan.retry.size, "photo")} again." else "",
+        ).filter { it.isNotEmpty() }.joinToString(" ")
+        if (reused > 0) remerge()
         save(); pump()
-        // This batch only. Earlier photos the owner said Not now to stay unread until asked from Photos.
-        if (cloudOffer) askCloud(photos.filter { it.id !in before && it.status == "waiting" }.map { it.id })
+        // This batch only, plus copies of it still unread. Earlier photos the owner said Not now to stay unread until asked from Photos.
+        val dupeHashes = plan.dupes.map { it.hash }.toSet()
+        if (cloudOffer) askCloud(photos.filter { (it.id !in before || it.hash in dupeHashes) && it.status == "waiting" && !consent.has(it.id) }.map { it.id })
+    }
+
+    /** Takes one photo off the list. Its scan stays cached by hash, so adding the file again needs no model call. */
+    fun removePhoto(id: String) {
+        val p = photos.firstOrNull { it.id == id } ?: return
+        if (p.status == "scanning") return
+        photos = photos.filter { it.id != id }
+        imageFile(id).delete()
+        notice = "Removed ${p.name}."
+        remerge(); save()
     }
 
     /** Asks before anything leaves; the answer comes back through [answerCloud]. */
@@ -131,12 +196,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: Exception) { emptyList() } finally { r.release() }
     }
 
-    private fun store(b: Bitmap, name: String) {
+    /** Keeps a small JPEG of [b]; true when an earlier scan of the same file was restored instead of reading it again. */
+    private fun store(b: Bitmap, name: String, hash: String?, frame: Int?): Boolean {
         val k = minOf(1f, 768f / maxOf(b.width, b.height))
         val small = if (k < 1f) Bitmap.createScaledBitmap(b, (b.width * k).toInt(), (b.height * k).toInt(), true) else b
         val id = synchronized(this) { "p${++seq}" }
         imageFile(id).outputStream().use { small.compress(Bitmap.CompressFormat.JPEG, 85, it) }
-        synchronized(this) { photos = photos + Photo(id = id, name = name, device = device) }
+        val fresh = Photo(id = id, name = name, device = device, hash = hash, frame = frame)
+        val earlier = Intake.recall(scanCache, fresh)
+        synchronized(this) { photos = photos + (earlier ?: fresh) }
+        return earlier != null
     }
 
     fun bitmap(id: String): Bitmap? = BitmapFactory.decodeFile(imageFile(id).path)
@@ -164,6 +233,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         // Boxes and embeddings to tell objects apart across photos; a failure only loses the grouping.
                         val seen = withContext(Dispatchers.Default) { runCatching { Objects.find(getApplication(), p.id, bmp) }.getOrDefault(emptyList()) }
                         setPhoto(p.id) { it.copy(sightings = seen) }
+                        photos.firstOrNull { it.id == p.id }?.let { scanCache = Intake.remember(scanCache, it) }
                     } catch (e: Exception) {
                         setPhoto(p.id) { it.copy(status = "failed", error = e.message ?: e.javaClass.simpleName) }
                     }
@@ -184,19 +254,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun update(key: String, f: (Item) -> Item) { items = items.map { if (it.key == key) f(it) else it }; save() }
 
-    suspend fun addLine(line: String) {
-        val r = Ai.parseLine(line)
+    /** Reads the owner's line into fields to check: on-device model if there is one, else fixed rules. Sends nothing. */
+    suspend fun readLine(line: String): Ai.Line = Ai.parseLine(line, deviceReady)
+
+    /** Only on the owner's tap: their words, shown first, to the cloud; counted on the ledger. */
+    suspend fun tidyLine(line: String): Ai.Line = Ai.tidyLineInCloud(line) { n, t, c -> sent = sent + Sent("Your words, to tidy: “$line”", n, t, c); save() }
+
+    /** Adds the fields the owner checked (and maybe corrected). */
+    fun addLine(line: String, r: Ai.Line) {
         val kind = if (r.kind in KINDS) r.kind else "other"
         val key = itemKey(r.room, kind, r.name)
-        if (r.source == Source.IN_CLOUD) sent = sent + Sent("Your words: “$line”", line.toByteArray().size, r.tokens)
-        remerge(items.filter { it.key != key } + Item(key = key, room = r.room, kind = kind, label = r.name, count = r.count, devices = listOf(device), decision = "keep", origin = "spoken"))
+        if (r.bytesSent > 0) sent = sent + Sent("Your words: “$line”", r.bytesSent, r.tokens)
+        remerge(items.filter { it.key != key } + Item(key = key, room = r.room, kind = kind, label = r.name, count = r.count, devices = listOf(device), decision = "keep", origin = "spoken", manualUsd = r.usd))
         save()
     }
 
     suspend fun identify(key: String, crop: Bitmap, printed: String): Ai.Identified {
         val it = items.first { it.key == key }
-        return Ai.identify(crop, it.kind, it.label, printed) { n, t ->
-            sent = sent + Sent("Crop of ${it.name}" + (if (printed.isNotEmpty()) " + printed text" else ""), n, t)
+        return Ai.identify(crop, it.kind, it.label, printed) { n, t, c ->
+            sent = sent + Sent("Crop of ${it.name}" + (if (printed.isNotEmpty()) " + printed text" else ""), n, t, c)
             save()
         }
     }
@@ -212,8 +288,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Only the owner's words leave, shown to them first; counted on the ledger. */
     suspend fun searchShops(words: String): Ai.Identified {
-        return Ai.searchShops(words) { n, t ->
-            sent = sent + Sent("Your words, to search shops: “$words”", n, t)
+        return Ai.searchShops(words) { n, t, c ->
+            sent = sent + Sent("Your words, to search shops: “$words”", n, t, c)
             save()
         }
     }
@@ -240,6 +316,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return name
     }
 
+    /** Google Search suggestion markup per item, shown with its price suggestion (Google requires it). In memory only. */
+    var suggestHtml by mutableStateOf(mapOf<String, String>()); private set
+
     /** Items whose words are out right now. */
     var priceAsking by mutableStateOf(setOf<String>()); private set
 
@@ -254,12 +333,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             priceAsking = priceAsking + keys
             items = items.map { if (it.key in keys) it.copy(suggestError = null) else it }
             try {
-                val r = Ai.suggestPrices(b) { n, t -> sent = sent + Sent("Item words, to suggest prices: “${b.items.joinToString("; ", transform = ::priceWords)}”", n, t); save() }
+                val r = Ai.suggestPrices(b) { n, t, c -> sent = sent + Sent("Item words, to suggest prices: “${b.items.joinToString("; ", transform = ::priceWords)}”", n, t, c); save() }
                 // suggestPrices is ONLY_IN_CLOUD, so a response that doesn't report where it ran can only be the cloud (as in chooseShop).
                 val share = r.bytesSent / b.items.size
                 b.items.forEachIndexed { n, it ->
                     val c = r.perItem[n]
                     if (c != null) found++ else failed++
+                    if (c != null && r.searchHtml != null) suggestHtml = suggestHtml + (it.key to r.searchHtml)
                     update(it.key) { i -> if (c != null) i.copy(suggested = Suggested(c.make, c.model, c.usd, c.url, c.why, r.sources, r.source ?: Source.IN_CLOUD, share)) else i.copy(suggestError = "No price found on the web") }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -277,10 +357,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Keep's one-tap ask for a single item; runs on the view model so scrolling the card away doesn't cancel it. */
     fun suggestOne(it: Item) { viewModelScope.launch { suggest(listOf(PriceBatch(it.room, listOf(it)))) } }
 
-    fun acceptSuggestion(key: String) = update(key) { i -> i.suggested?.let { i.copy(price = it.accepted(), suggested = null) } ?: i }
+    fun acceptSuggestion(key: String) { suggestHtml = suggestHtml - key; update(key) { i -> i.suggested?.let { i.copy(price = it.accepted(), suggested = null) } ?: i } }
     /** Accept the source, and put its price in the owner's own field to change. */
-    fun editSuggestion(key: String) = update(key) { i -> i.suggested?.let { i.copy(price = it.accepted(), manualUsd = it.usd, suggested = null) } ?: i }
-    fun skipSuggestion(key: String) = update(key) { i -> i.copy(suggested = null) }
+    fun editSuggestion(key: String) { suggestHtml = suggestHtml - key; update(key) { i -> i.suggested?.let { i.copy(price = it.accepted(), manualUsd = it.usd, suggested = null) } ?: i } }
+    fun skipSuggestion(key: String) { suggestHtml = suggestHtml - key; update(key) { i -> i.copy(suggested = null) } }
 
     /** The last letter as the model wrote it, placeholders and all; the owner's details go in only for display. In memory only. */
     var letter by mutableStateOf(""); private set
@@ -290,8 +370,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Sends only the kept list; streams into [letter]. Counted on the ledger only when it ran in the cloud. */
     suspend fun writeLetter(): Ai.Letter {
         letter = ""
-        return Ai.writeLetter(letterRequest(), { letter = it }) { n, t ->
-            sent = sent + Sent("Kept list, to write the cover letter", n, t)
+        return Ai.writeLetter(letterRequest(), { letter = it }) { n, t, c ->
+            sent = sent + Sent("Kept list, to write the cover letter", n, t, c)
             save()
         }.also { letter = it.text }
     }
@@ -304,13 +384,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun wipe() {
         dir.deleteRecursively(); File(dir, "photos").mkdirs()
-        photos = emptyList(); items = emptyList(); sent = emptyList(); runs = Runs(); seq = 0; answers = emptyMap(); consent.clear()
+        photos = emptyList(); items = emptyList(); sent = emptyList(); runs = Runs(); seq = 0; answers = emptyMap(); consent.clear(); scanCache = emptyMap(); notice = ""
         household = ""; insurer = ""; policyNumber = ""; letter = ""
     }
 
-    private data class Saved(val seq: Int, val photos: List<Photo>, val items: List<Item>, val sent: List<Sent>, val limit: Double, val ca: Boolean, val answers: Map<String, Boolean>? = null, val household: String? = null, val insurer: String? = null, val policyNumber: String? = null, val runs: Runs? = null)
+    private data class Saved(val seq: Int, val photos: List<Photo>, val items: List<Item>, val sent: List<Sent>, val limit: Double, val ca: Boolean, val answers: Map<String, Boolean>? = null, val household: String? = null, val insurer: String? = null, val policyNumber: String? = null, val runs: Runs? = null, val scans: Map<String, Intake.CachedScan>? = null)
     fun save() {
-        val s = Saved(seq, photos.map { if (it.status == "scanning") it.copy(status = "waiting") else it }, items, sent, limit, californiaTotalLoss, answers, household, insurer, policyNumber, runs)
+        val s = Saved(seq, photos.map { if (it.status == "scanning") it.copy(status = "waiting") else it }, items, sent, limit, californiaTotalLoss, answers, household, insurer, policyNumber, runs, scanCache)
         runCatching { stateFile.writeText(Gson().toJson(s)) }
     }
     private fun restore() {
@@ -323,6 +403,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         seq = s.seq; photos = s.photos.map { it.fixed() }; sent = s.sent; limit = s.limit; californiaTotalLoss = s.ca
         answers = s.answers ?: emptyMap()
         runs = s.runs ?: Runs()
+        scanCache = s.scans ?: emptyMap()
         household = s.household ?: ""; insurer = s.insurer ?: ""; policyNumber = s.policyNumber ?: ""
         remerge(s.items.map { it.fixed() })
     }

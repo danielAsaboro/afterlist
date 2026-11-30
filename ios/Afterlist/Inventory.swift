@@ -18,6 +18,10 @@ struct Photo: Codable, Identifiable, Sendable {
     var found: [Found] = []
     /// Object boxes with embeddings, found on this iPhone. Never leave it. Optional so older saves still load.
     var sightings: [Sighting]? = nil
+    /// SHA-256 of the original file, computed on this iPhone (`Intake`); a video's frames share it.
+    var hash: String? = nil
+    /// Which frame of a video this is, from 0.
+    var frame: Int? = nil
 }
 
 struct Price: Codable, Sendable {
