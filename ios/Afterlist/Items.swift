@@ -38,6 +38,13 @@ struct ItemsView: View {
                     if !pending.isEmpty {
                         Button("Keep all") { for it in pending { model.update(it.key) { $0.decision = .keep } } }.buttonStyle(SoftPill())
                     }
+                    // The iPhone's own voice reads what is shown; nothing is sent.
+                    if its.contains(where: { $0.decision == .keep }) {
+                        let id = "list:\(room?.rawValue ?? "all")"
+                        let on = Speaker.shared.playing == id
+                        Button { Speaker.shared.toggle(id) { ReadAloud.list(its) } } label: { Label(on ? "Stop reading" : "Read aloud", systemImage: on ? "stop.fill" : "speaker.wave.2") }
+                            .buttonStyle(SoftPill(selected: on))
+                    }
                 }
                 let unpriced = Cloud.configured ? its.filter(Prices.needsPrice).count : 0
                 if unpriced > 0 {
@@ -432,6 +439,7 @@ struct PriceSheet: View {
     @State private var rect = CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
     @State private var status = ""
     @State private var sending = false
+    @State private var live = ""
     @State private var printed = ""
     @State private var readSeq = 0
     @State private var result: Cloud.Identified?
@@ -484,6 +492,7 @@ struct PriceSheet: View {
                             Button(sending ? "Searching shops…" : "Find it") { send() }
                                 .buttonStyle(DarkPill()).disabled(sending || rect.width < 0.05)
                             if !status.isEmpty { Text(status).font(.subheadline.bold()) }
+                            if sending { HowMatchedLive(text: live) }
                         }
                     }
                     if let r = result {
@@ -541,15 +550,30 @@ struct PriceSheet: View {
         sending = true
         status = ""
         result = nil
+        live = ""
         Task {
             defer { sending = false }
-            do { result = try await model.identify(item.key, crop: c, printed: printed) }
+            do { result = try await model.identify(item.key, crop: c, printed: printed) { live = $0 } }
             catch { status = "Nothing found: \(error.localizedDescription)" }
         }
     }
 }
 
 /// Gemini's own thought summary: how it searched and compared. Collapsed, plain text, only when one came back.
+/// "How it matched" while the model is still searching: its thought summary as it streams in, open, plain text.
+/// Not announced piece by piece: the status line already says "Searching shops…".
+struct HowMatchedLive: View {
+    let text: String
+    var body: some View {
+        if !text.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("How it matched").font(.subheadline.bold()).foregroundStyle(Pal.ink)
+                Text(text).font(.subheadline).foregroundStyle(Pal.ink2).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
 struct HowMatched: View {
     let thinking: String?
     var body: some View {

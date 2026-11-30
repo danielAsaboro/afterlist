@@ -153,6 +153,7 @@ struct ShopSheet: View {
     @State private var pick = -1
     @State private var status = ""
     @State private var sending = false
+    @State private var live = ""
     @State private var result: Cloud.Identified?
 
     var body: some View {
@@ -179,6 +180,7 @@ struct ShopSheet: View {
                             .buttonStyle(DarkPill(wide: true)).disabled(sending)
                     }
                     if !status.isEmpty { Text(status).font(.subheadline.bold()).foregroundStyle(Pal.ink) }
+                    if sending { HowMatchedLive(text: live) }
                     if let r = result {
                         HowMatched(thinking: r.thinking)
                         ForEach(r.candidates) { c in candidate(c, r) }
@@ -225,10 +227,11 @@ struct ShopSheet: View {
         guard !sending else { return }
         sending = true
         status = "Searching shops…"
+        live = ""
         Task {
             defer { sending = false }
             do {
-                let r = try await model.searchShops(words)
+                let r = try await model.searchShops(words) { live = $0 }
                 result = r
                 status = "\(r.candidates.count) \(r.candidates.count == 1 ? "match" : "matches") found in the cloud."
             } catch {

@@ -63,6 +63,7 @@ targets:
       - path: Afterlist/Config.swift
       - path: Afterlist/Intake.swift
       - path: Afterlist/PrintedLabel.swift
+      - path: Afterlist/ReadAloud.swift
       - path: Afterlist/Help.swift
       - path: Afterlist/Copy.swift
       - path: Afterlist/Line.swift

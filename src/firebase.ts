@@ -7,6 +7,7 @@ import { KINDS, ROOMS, isRoom, type Room } from './vocab';
 import { cleanPrinted, parseCandidates, type Candidate, type Source } from './inventory';
 import { parseLineOnDevice, type Fields } from './line';
 import { callBytes, twoPass, type Pass, type Runner } from './cloudscan';
+import { ChunkFold, type StreamChunk } from './stream';
 import { PRICE_PROMPT, batchWords, parseSuggestions, priceWords, type PriceBatch } from './prices';
 export type { ScanResult } from './cloudscan';
 export type { Candidate };
@@ -264,19 +265,31 @@ function grounded(res: Grounded, bytesSent: number): Identified {
   return { candidates, sources, source: sourceOf(res), bytesSent, searchHtml: meta?.searchEntryPoint?.renderedContent, tokens: tokensOf(res), cached: cachedOf(res), read, thinking: res.thoughtSummary?.()?.trim() || undefined };
 }
 
-/** [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal). */
-export async function identifyItem(cropBase64: string, kind: string, label: string | undefined, printed: string, onSend: OnSend): Promise<Identified> {
-  if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment');
-  const bytesSent = Math.round((cropBase64.length * 3) / 4) + new Blob([printed]).size;
-  let r;
+async function streamGrounded(m: Model, request: Parameters<Model['generateContentStream']>[0], bytesSent: number, onSend: OnSend, onThinking?: (soFar: string) => void): Promise<Identified> {
+  const fold = new ChunkFold();
   try {
-    r = await identifyModel().generateContent([IDENTIFY_PROMPT(kind, label, printed), imagePart(cropBase64)]);
+    const r = await m.generateContentStream(request);
+    for await (const c of r.stream) {
+      const soFar = fold.add(c as unknown as StreamChunk);
+      if (soFar !== undefined) onThinking?.(soFar);
+    }
   } catch (e) {
-    if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
+    if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent, fold.usageSoFar ? tokensOf({ usageMetadata: fold.usageSoFar }) : undefined);
     throw e;
   }
-  onSend(bytesSent, tokensOf(r.response), cachedOf(r.response));
-  return grounded(r.response, bytesSent);
+  const res = fold.result();
+  onSend(bytesSent, tokensOf(res), cachedOf(res));
+  return grounded(res, bytesSent);
+}
+
+/**
+ * [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal).
+ * [onThinking] hears "How it matched" as it streams (only when Remote Config has thinking on).
+ */
+export async function identifyItem(cropBase64: string, kind: string, label: string | undefined, printed: string, onSend: OnSend, onThinking?: (soFar: string) => void): Promise<Identified> {
+  if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment');
+  const bytesSent = Math.round((cropBase64.length * 3) / 4) + new Blob([printed]).size;
+  return streamGrounded(identifyModel(), [IDENTIFY_PROMPT(kind, label, printed), imagePart(cropBase64)], bytesSent, onSend, onThinking);
 }
 
 // ---------- 4. Search shops by the owner's words: ONLY_IN_CLOUD with Google Search. ----------
@@ -291,18 +304,9 @@ Up to 3 candidates, most likely first. usd is the price of a new one today in th
 In their own words: "${words}"`;
 
 /** [onSend] hears the bytes once the request has gone out, on a reply or on a failure after sending (not on an App Check refusal). */
-export async function searchShops(words: string, onSend: OnSend): Promise<Identified> {
+export async function searchShops(words: string, onSend: OnSend, onThinking?: (soFar: string) => void): Promise<Identified> {
   if (!cloudConfigured) throw new Error('Cloud is not configured on this deployment');
-  const bytesSent = new Blob([words]).size;
-  let r;
-  try {
-    r = await identifyModel().generateContent(SHOP_PROMPT(words));
-  } catch (e) {
-    if (!/appCheck\//.test((e as Error).message)) onSend(bytesSent);
-    throw e;
-  }
-  onSend(bytesSent, tokensOf(r.response), cachedOf(r.response));
-  return grounded(r.response, bytesSent);
+  return streamGrounded(identifyModel(), SHOP_PROMPT(words), new Blob([words]).size, onSend, onThinking);
 }
 
 // ---------- 5. Cover letter: PREFER_IN_CLOUD, streamed. Only the kept list (rooms, names, counts, prices). ----------

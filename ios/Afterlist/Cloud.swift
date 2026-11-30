@@ -100,17 +100,43 @@ enum Cloud {
     static func cached(_ r: GenerateContentResponse) -> Int { r.usageMetadata?.cachedContentTokenCount ?? 0 }
 
     /// Candidates plus the proof: search sources and the shop pages URL context actually read.
-    private static func grounded(_ r: GenerateContentResponse, bytes: Int) throws -> Identified {
-        let candidates = parseCandidates(r.text ?? "")
+    private static func grounded(text: String, thinking: String, meta: GroundingMetadata?, urls: URLContextMetadata?, tokens: Int, bytes: Int) throws -> Identified {
+        let candidates = parseCandidates(text)
         guard !candidates.isEmpty else { throw CloudError.noMatch }
-        let c0 = r.candidates.first
-        let links = (c0?.groundingMetadata?.groundingChunks ?? []).compactMap { c -> Price.Link? in
+        let links = (meta?.groundingChunks ?? []).compactMap { c -> Price.Link? in
             guard let uri = c.web?.uri else { return nil }
             return Price.Link(title: c.web?.title ?? uri, uri: uri)
         }
-        let read = (c0?.urlContextMetadata?.urlMetadata ?? []).compactMap { $0.retrievalStatus == .success ? $0.retrievedURL?.absoluteString : nil }
-        let thinking = r.thoughtSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return Identified(candidates: candidates, sources: Array(links.prefix(3)), bytesSent: bytes, tokens: tokens(r), read: read, thinking: thinking?.isEmpty == false ? thinking : nil, searchHtml: searchHtml(r))
+        let read = (urls?.urlMetadata ?? []).compactMap { $0.retrievalStatus == .success ? $0.retrievedURL?.absoluteString : nil }
+        let t = thinking.trimmingCharacters(in: .whitespacesAndNewlines)
+        let html = meta?.searchEntryPoint?.renderedContent
+        return Identified(candidates: candidates, sources: Array(links.prefix(3)), bytesSent: bytes, tokens: tokens, read: read, thinking: t.isEmpty ? nil : t, searchHtml: html?.isEmpty == false ? html : nil)
+    }
+
+    /// Streams a grounded call so "How it matched" (the model's own thought summary) appears while it searches; [onThinking]
+    /// hears the summary so far, as plain text. The reply is rebuilt from the chunks: the answer text, the last non-empty
+    /// grounding metadata (it carries the Search suggestion Google requires), the first URL-context metadata and the last
+    /// usage metadata. Same rules as the web's ChunkFold (src/stream.ts). [onSend] hears the bytes once the request went
+    /// out, on a reply or on a failure after sending (not on an App Check refusal), as before.
+    @MainActor private static func streamGrounded(_ parts: [any PartsRepresentable], bytes: Int, onSend: @MainActor (Int, Int, Int) -> Void, onThinking: @MainActor (String) -> Void) async throws -> Identified {
+        var text = "", thinking = ""
+        var usage: GenerateContentResponse.UsageMetadata?
+        var meta: GroundingMetadata?, urls: URLContextMetadata?
+        do {
+            for try await c in try identifyModel().generateContentStream([ModelContent(parts: parts)]) {
+                text += c.text ?? ""
+                if let u = c.usageMetadata { usage = u }
+                let c0 = c.candidates.first
+                if let g = c0?.groundingMetadata, !g.groundingChunks.isEmpty || g.searchEntryPoint != nil { meta = g }
+                if urls == nil, let u = c0?.urlContextMetadata, !u.urlMetadata.isEmpty { urls = u }
+                if let t = c.thoughtSummary, !t.isEmpty { thinking += t; onThinking(thinking) }
+            }
+        } catch {
+            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, usage?.totalTokenCount ?? 0, 0) }
+            throw error
+        }
+        onSend(bytes, usage?.totalTokenCount ?? 0, usage?.cachedContentTokenCount ?? 0)
+        return try grounded(text: text, thinking: thinking, meta: meta, urls: urls, tokens: usage?.totalTokenCount ?? 0, bytes: bytes)
     }
 
     /// Fixed instructions first, the item last, so identify calls share their opening text (see `cached`). Same as the web's IDENTIFY_PROMPT.
@@ -128,18 +154,11 @@ enum Cloud {
 
     /// Only the owner-approved crop and the text read from it on this iPhone are sent.
     /// [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal).
-    @MainActor static func identify(crop: UIImage, kind: String, label: String?, printed: String, onSend: @MainActor (Int, Int, Int) -> Void) async throws -> Identified {
+    /// [onThinking] hears "How it matched" as it streams (only when Remote Config has thinking on).
+    @MainActor static func identify(crop: UIImage, kind: String, label: String?, printed: String, onSend: @MainActor (Int, Int, Int) -> Void, onThinking: @MainActor (String) -> Void = { _ in }) async throws -> Identified {
         guard configured else { throw CloudError.notConfigured }
-        let gm = identifyModel()
         let jpeg = crop.jpegData(compressionQuality: 0.85) ?? Data()
-        let bytes = jpeg.count + printed.utf8.count
-        let r: GenerateContentResponse
-        do { r = try await gm.generateContent(identifyPrompt(kind: kind, label: label, printed: printed), crop) } catch {
-            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0, 0) }
-            throw error
-        }
-        onSend(bytes, tokens(r), cached(r))
-        return try grounded(r, bytes: bytes)
+        return try await streamGrounded([identifyPrompt(kind: kind, label: label, printed: printed), crop], bytes: jpeg.count + printed.utf8.count, onSend: onSend, onThinking: onThinking)
     }
 
     /// Fixed instructions first, the owner's words last (see `cached`). Same as the web's SHOP_PROMPT.
@@ -158,17 +177,9 @@ enum Cloud {
     /// Only the owner's own words (shown to them first) go to Google Search; no photo, no audio.
     /// [onSend] hears the bytes once the words have gone out: on a reply, or on a failure after sending (not an App Check refusal),
     /// the same rule as the cloud scan.
-    @MainActor static func searchShops(words: String, onSend: @MainActor (Int, Int, Int) -> Void) async throws -> Identified {
+    @MainActor static func searchShops(words: String, onSend: @MainActor (Int, Int, Int) -> Void, onThinking: @MainActor (String) -> Void = { _ in }) async throws -> Identified {
         guard configured else { throw CloudError.notConfigured }
-        let gm = identifyModel()
-        let bytes = words.utf8.count
-        let r: GenerateContentResponse
-        do { r = try await gm.generateContent(shopPrompt(words)) } catch {
-            if String(describing: error).range(of: "app ?check", options: [.regularExpression, .caseInsensitive]) == nil { onSend(bytes, 0, 0) }
-            throw error
-        }
-        onSend(bytes, tokens(r), cached(r))
-        return try grounded(r, bytes: bytes)
+        return try await streamGrounded([shopPrompt(words)], bytes: words.utf8.count, onSend: onSend, onThinking: onThinking)
     }
 
     /// One reply for a room batch: a candidate per item (nil where nothing was found).

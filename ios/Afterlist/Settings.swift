@@ -42,6 +42,10 @@ struct SettingsView: View {
                     Divider().padding(.horizontal, 16)
                     Button { writing = true } label: { NavRow(icon: "envelope", text: "Write cover letter") }
                     Divider().padding(.horizontal, 16)
+                    Button { Speaker.shared.toggle("list:all") { ReadAloud.list(model.view) } } label: {
+                        NavRow(icon: "speaker.wave.2", text: Speaker.shared.playing == "list:all" ? "Stop reading the list" : "Read the list aloud")
+                    }
+                    Divider().padding(.horizontal, 16)
                     Button { nav.linking = true } label: { NavRow(icon: "wifi", text: "Connect a device on this Wi-Fi") }
                     Divider().padding(.horizontal, 16)
                     ShareLink(item: model.sharedURL()) { NavRow(icon: "square.and.arrow.up", text: "Share list to another device") }
@@ -145,6 +149,8 @@ struct LetterSheet: View {
                             }
                             .buttonStyle(SoftPill())
                             ShareLink(item: text) { Text("Share") }.buttonStyle(SoftPill())
+                            let on = Speaker.shared.playing == "letter"
+                            Button(on ? "Stop reading" : "Read aloud") { Speaker.shared.toggle("letter") { ReadAloud.letter(text) } }.buttonStyle(SoftPill(selected: on))
                         }
                     }
                 }
@@ -154,6 +160,7 @@ struct LetterSheet: View {
             .presentationDetents([.medium, .large])
         }
         .onAppear { if !model.letterText.isEmpty { text = model.filled(model.letterText) } }
+        .onDisappear { if Speaker.shared.playing == "letter" { Speaker.shared.stop() } }
     }
 
     private func write() {

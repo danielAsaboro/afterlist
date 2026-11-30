@@ -236,6 +236,19 @@ fun Field(value: String, onChange: (String) -> Unit, label: String? = null, modi
 @Composable
 fun PageReadTag(r: Ai.Identified, c: Candidate) { if (pageRead(r.read, c.url)) Tag("Shop page read") }
 
+/**
+ * "How it matched" while the model is still searching: its thought summary as it streams in, open, plain text.
+ * Not a live region: the status line already says "Searching shops…", and TalkBack shouldn't read every fragment.
+ */
+@Composable
+fun HowMatchedLive(soFar: String) {
+    if (soFar.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("How it matched", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Text(soFar, fontSize = 13.sp, color = pal.ink2)
+    }
+}
+
 /** Gemini's own thought summary: how it searched and compared. Collapsed until asked; plain text, never markup. */
 @Composable
 fun HowMatched(r: Ai.Identified) {

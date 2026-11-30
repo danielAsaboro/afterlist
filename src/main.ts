@@ -12,6 +12,7 @@ import { icon, type IconName } from './icons';
 import { labelFrom, parseQuery, searchItems, shopWords } from './search';
 import { batchWords, needsPrice, priceBatches, priceWords, type PriceBatch } from './prices';
 import { fillLetter, letterPrompt } from './letter';
+import { canSpeak, letterSpeech, listSpeech, onSpeaking, speak, speakingId, stopSpeaking } from './speak';
 import { alreadyAdded, planAdd, recall, remember, sha256Hex, type ScanCache } from './intake';
 import { help, type HelpKey } from './help';
 import { info } from './info';
@@ -431,12 +432,14 @@ $('find-send').addEventListener('click', async () => {
   btn.setAttribute('aria-disabled', 'true');
   $('find-result').textContent = 'Searching shops…';
   try {
-    const r = await searchShops(f.words, (n, t, c) => { sent.push({ what: `Your words, to search shops: “${f.words}”`, bytes: n, tokens: t, cached: c }); persist(); });
+    $('find-candidates').replaceChildren();
+    const r = await searchShops(f.words, (n, t, c) => { sent.push({ what: `Your words, to search shops: “${f.words}”`, bytes: n, tokens: t, cached: c }); persist(); }, liveMatching($('find-candidates')));
     $('find-result').textContent = `${plural(r.candidates.length, 'match', 'matches')} found in the cloud.`;
     btn.hidden = true;
     showShopCandidates(f, r);
     render();
   } catch (e) {
+    $('find-candidates').replaceChildren();
     $('find-result').textContent = `Nothing found: ${cloudError(e)}`;
   } finally {
     btn.removeAttribute('aria-disabled');
@@ -607,11 +610,12 @@ $('crop-send').addEventListener('click', async () => {
   try {
     const b64 = await cropToJpeg(cropImg.src, crop);
     const it = pricing;
-    const r = await identifyItem(b64, it.kind, it.label, printed, (n, t, c) => { sent.push({ what: `Crop of ${it.label ?? it.kind}${printed ? ' + printed text' : ''}`, bytes: n, tokens: t, cached: c }); persist(); });
+    const r = await identifyItem(b64, it.kind, it.label, printed, (n, t, c) => { sent.push({ what: `Crop of ${it.label ?? it.kind}${printed ? ' + printed text' : ''}`, bytes: n, tokens: t, cached: c }); persist(); }, liveMatching($('candidates')));
     $('price-result').textContent = '';
     showCandidates(it, r);
     render();
   } catch (e) {
+    $('candidates').replaceChildren();
     $('price-result').textContent = `Nothing found: ${cloudError(e)}`;
   } finally {
     btn.removeAttribute('aria-disabled');
@@ -780,6 +784,26 @@ $('letter-send').addEventListener('click', async () => {
     render();
   }
 });
+// ---------- read aloud (this device's own voice; nothing is sent) ----------
+let voiceReady = false;
+void canSpeak().then((ok) => { voiceReady = ok; $('letter-read').hidden = !ok; render(); });
+onSpeaking((id) => { $('letter-read').textContent = id === 'letter' ? 'Stop reading' : 'Read aloud'; render(); });
+/** Starts [id] or, if it is the one playing, stops it. Speech uses only an on-device voice (speak.ts). */
+function toggleRead(id: string, parts: () => string[]) {
+  if (speakingId() === id) return stopSpeaking();
+  speak(id, parts()).catch((e) => announce((e as Error).message));
+}
+/** A Read aloud / Stop reading button for the list (or a room's part of it); null when this device has no local voice. */
+function readButton(its: Item[], key: string) {
+  if (!voiceReady) return null;
+  const on = speakingId() === key;
+  const b = button(withIcon('speaker', on ? 'Stop reading' : 'Read aloud'), () => toggleRead(key, () => listSpeech(its)), 'toggle', `read:${key}`);
+  b.setAttribute('aria-pressed', String(on));
+  return b;
+}
+$('letter-read').addEventListener('click', () => toggleRead('letter', () => letterSpeech($('letter-text').textContent ?? '')));
+letterDlg.addEventListener('close', () => { if (speakingId() === 'letter') stopSpeaking(); });
+
 $('letter-copy').addEventListener('click', () => void navigator.clipboard.writeText($('letter-text').textContent ?? '').then(() => announce('Letter copied.')));
 $('letter-save').addEventListener('click', () => download('cover-letter.txt', 'text/plain', $('letter-text').textContent ?? ''));
 const shareList = () => download('afterlist-items.json', 'application/json', JSON.stringify(toShared(items, DEVICE), null, 1));
@@ -838,6 +862,15 @@ const urlKey = (u: string) => { try { const x = new URL(u); return `${x.host.rep
 /** The shop page behind a candidate was really fetched by URL context, not only named by the model. */
 const pageTag = (r: Identified, c: Candidate) => (c.url && r.read.some((u) => urlKey(u) === urlKey(c.url)) ? el('span', { className: 'tag' }, 'Shop page read') : null);
 /** Gemini's own thought summary: how it searched and compared. Plain text, never markup. */
+/**
+ * "How it matched" while the model searches: its own thought summary, streamed in as plain text (textContent, never HTML).
+ * Not a live region: the status line already says "Searching shops…", and a screen reader shouldn't read every fragment.
+ */
+function liveMatching(list: HTMLElement) {
+  const p = el('p', {});
+  const li = el('li', { className: 'how-matched live' }, attrs(el('details', {}, el('summary', {}, 'How it matched'), p), { open: '' }));
+  return (soFar: string) => { if (!li.isConnected) list.replaceChildren(li); p.textContent = soFar; };
+}
 const howMatched = (r: Identified) => (r.thinking ? [el('li', { className: 'how-matched' }, el('details', {}, el('summary', {}, 'How it matched'), el('p', {}, r.thinking)))] : []);
 const roomTag = (room: string) => el('span', { className: 'tag room' }, cap(room));
 function photoStatus(p: Photo) {
@@ -1043,7 +1076,8 @@ function itemsView(room?: Room): View {
     const suggestAll = unpriced ? button(withIcon('cloud', `Suggest prices (${unpriced})`), () => openPrices(its), 'toggle', 'suggest-all') : null;
     suggestAll?.setAttribute('aria-label', `Suggest prices for ${plural(unpriced, 'kept item')} without a price. Shows the words first.`);
     const bulk = wide.matches ? bulkBar(its, refresh) : null;
-    meta.replaceChildren(...(bulk ? [bulk] : [keepAll, suggestAll].filter((x): x is HTMLButtonElement => x !== null)));
+    const read = its.some((i) => i.decision === 'keep') ? readButton(its, `list:${room ?? 'all'}`) : null;
+    meta.replaceChildren(...(bulk ? [bulk, read] : [keepAll, suggestAll, read]).filter((x): x is HTMLButtonElement => x !== null));
     meta.hidden = !meta.childElementCount;
     count.textContent = matchText(its.length);
     announceMatches(its.length);
@@ -1359,6 +1393,7 @@ function settingsView(): View {
       el('div', { className: 'card list-card' },
         navRow('export', 'Export list', exportList),
         navRow('pen', 'Write cover letter', openLetter),
+        ...(voiceReady ? [navRow('speaker', speakingId() === 'list:all' ? 'Stop reading the list' : 'Read the list aloud', () => toggleRead('list:all', () => listSpeech(view())))] : []),
         navRow('wifi', 'Connect a device on this Wi-Fi', () => void openLinkDialog()),
         navRow('share', 'Share list to another device', shareList),
         navRow('import', 'Add a list from another device', () => importInput.click())),

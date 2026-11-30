@@ -286,12 +286,12 @@ final class AppModel {
         save()
     }
 
-    func identify(_ key: String, crop: UIImage, printed: String) async throws -> Cloud.Identified {
+    func identify(_ key: String, crop: UIImage, printed: String, onThinking: @MainActor (String) -> Void = { _ in }) async throws -> Cloud.Identified {
         guard let it = view.first(where: { $0.key == key }) else { throw Cloud.CloudError.noMatch }
-        let r = try await Cloud.identify(crop: crop, kind: it.kind, label: it.label, printed: printed) { [weak self] n, t, c in
+        let r = try await Cloud.identify(crop: crop, kind: it.kind, label: it.label, printed: printed, onSend: { [weak self] n, t, c in
             self?.sent.append(SentEntry(what: "Crop of \(it.name)\(printed.isEmpty ? "" : " + printed text")", bytes: n, tokens: t, cached: c))
             self?.save()
-        }
+        }, onThinking: onThinking)
         ran(r.source)
         return r
     }
@@ -318,11 +318,11 @@ final class AppModel {
     var query = ""
 
     /// Only the words shown in the sheet are sent; they are counted on the ledger once the reply comes back.
-    func searchShops(_ words: String) async throws -> Cloud.Identified {
-        let r = try await Cloud.searchShops(words: words) { [weak self] n, t, c in
+    func searchShops(_ words: String, onThinking: @MainActor (String) -> Void = { _ in }) async throws -> Cloud.Identified {
+        let r = try await Cloud.searchShops(words: words, onSend: { [weak self] n, t, c in
             self?.sent.append(SentEntry(what: "Your words, to search shops: “\(words)”", bytes: n, tokens: t, cached: c))
             self?.save()
-        }
+        }, onThinking: onThinking)
         ran(r.source)
         return r
     }

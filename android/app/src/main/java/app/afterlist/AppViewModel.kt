@@ -269,12 +269,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         save()
     }
 
-    suspend fun identify(key: String, crop: Bitmap, printed: String): Ai.Identified {
+    suspend fun identify(key: String, crop: Bitmap, printed: String, onThinking: (String) -> Unit = {}): Ai.Identified {
         val it = items.first { it.key == key }
-        return Ai.identify(crop, it.kind, it.label, printed) { n, t, c ->
+        return Ai.identify(crop, it.kind, it.label, printed, { n, t, c ->
             sent = sent + Sent("Crop of ${it.name}" + (if (printed.isNotEmpty()) " + printed text" else ""), n, t, c)
             save()
-        }
+        }, onThinking)
     }
 
     /** The owner picked a candidate: "exact" or "close". */
@@ -287,11 +287,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var query by mutableStateOf("")
 
     /** Only the owner's words leave, shown to them first; counted on the ledger. */
-    suspend fun searchShops(words: String): Ai.Identified {
-        return Ai.searchShops(words) { n, t, c ->
+    suspend fun searchShops(words: String, onThinking: (String) -> Unit = {}): Ai.Identified {
+        return Ai.searchShops(words, { n, t, c ->
             sent = sent + Sent("Your words, to search shops: “$words”", n, t, c)
             save()
-        }
+        }, onThinking)
     }
 
     /**
@@ -361,6 +361,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Accept the source, and put its price in the owner's own field to change. */
     fun editSuggestion(key: String) { suggestHtml = suggestHtml - key; update(key) { i -> i.suggested?.let { i.copy(price = it.accepted(), manualUsd = it.usd, suggested = null) } ?: i } }
     fun skipSuggestion(key: String) { suggestHtml = suggestHtml - key; update(key) { i -> i.copy(suggested = null) } }
+
+    /** Which reading is playing ("list:<room or all>" or "letter"), or null. The phone's own on-device voice only (Speak.kt). */
+    var speaking by mutableStateOf<String?>(null); private set
+    /** True once the phone's speech engine is up with a local English voice; Read aloud is hidden until then. */
+    var canRead by mutableStateOf(false); private set
+    private val reader = ReadAloud(app) { speaking = it }.also { r -> r.onReady { canRead = true } }
+    fun readList(id: String, its: List<Item>) = reader.toggle(id) { listSpeech(its) }
+    fun readLetter() = reader.toggle("letter") { letterSpeech(filledLetter()) }
+    fun stopReading() = reader.stop()
+    override fun onCleared() { reader.shutdown() }
 
     /** The last letter as the model wrote it, placeholders and all; the owner's details go in only for display. In memory only. */
     var letter by mutableStateOf(""); private set

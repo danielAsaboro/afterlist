@@ -226,6 +226,7 @@ fun ShopsSheet(vm: AppViewModel, words: String, onClose: () -> Unit) {
     var forKey by remember(words) { mutableStateOf(targets.firstOrNull()?.key) }
     var status by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
+    var live by remember { mutableStateOf("") }
     var result by remember { mutableStateOf<Ai.Identified?>(null) }
     val p = pal
     ModalBottomSheet(onDismissRequest = onClose, containerColor = p.card, shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)) {
@@ -251,15 +252,16 @@ fun ShopsSheet(vm: AppViewModel, words: String, onClose: () -> Unit) {
                 }
             }
             if (result == null) DarkPill(if (sending) "Searching shops…" else "Search shops", Modifier.fillMaxWidth(), Ic.Search, enabled = !sending) {
-                sending = true; status = "Searching shops…"
+                sending = true; status = "Searching shops…"; live = ""
                 scope.launch {
-                    runCatching { vm.searchShops(words) }
+                    runCatching { vm.searchShops(words) { live = it } }
                         .onSuccess { result = it; status = "${plural(it.candidates.size, "match", "matches")} found in the cloud." }
                         .onFailure { status = "Nothing found: ${it.message}" }
                     sending = false
                 }
             }
             if (status.isNotEmpty()) Text(status, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            if (sending) HowMatchedLive(live)
             result?.let { r ->
                 HowMatched(r)
                 r.candidates.forEach { c ->

@@ -12,6 +12,9 @@ import com.google.firebase.ai.OnDeviceModelOption
 import com.google.firebase.ai.OnDeviceModelStatus
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerateContentResponse
+import com.google.firebase.ai.type.GroundingMetadata
+import com.google.firebase.ai.type.UrlContextMetadata
+import com.google.firebase.ai.type.UsageMetadata
 import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.Schema
@@ -298,13 +301,42 @@ object Ai {
     class Identified(val candidates: List<Candidate>, val sources: List<Link>, val bytesSent: Int, val source: Source?, val read: List<String>, val thinking: String? = null, val searchHtml: String? = null)
 
     /** Candidates plus the proof: search sources and the shop pages URL context read. */
-    private fun grounded(r: GenerateContentResponse, bytes: Int): Identified {
-        val candidates = parseCandidates(r.text ?: "")
+    private fun grounded(text: String, thinking: String, meta: GroundingMetadata?, urls: UrlContextMetadata?, source: InferenceSource?, bytes: Int): Identified {
+        val candidates = parseCandidates(text)
         check(candidates.isNotEmpty()) { "No match found" }
-        val c0 = r.candidates.firstOrNull()
-        val links = c0?.groundingMetadata?.groundingChunks.orEmpty().mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
-        val read = c0?.urlContextMetadata?.urlMetadata.orEmpty().mapNotNull { u -> u.retrievedUrl?.takeIf { u.urlRetrievalStatus == UrlRetrievalStatus.SUCCESS } }
-        return Identified(candidates, links, bytes, reported(r.inferenceSource), read, r.thoughtSummary?.trim()?.ifEmpty { null }, searchHtml(r))
+        val links = meta?.groundingChunks.orEmpty().mapNotNull { c -> c.web?.uri?.let { Link(c.web?.title ?: it, it) } }.take(3)
+        val read = urls?.urlMetadata.orEmpty().mapNotNull { u -> u.retrievedUrl?.takeIf { u.urlRetrievalStatus == UrlRetrievalStatus.SUCCESS } }
+        val html = meta?.searchEntryPoint?.renderedContent?.takeIf { it.isNotBlank() }
+        return Identified(candidates, links, bytes, reported(source), read, thinking.trim().ifEmpty { null }, html)
+    }
+
+    /**
+     * Streams a grounded call so "How it matched" (the model's own thought summary) appears while it searches; [onThinking]
+     * hears the summary so far, as plain text. The reply is rebuilt from the chunks: the answer text, the last non-empty
+     * grounding metadata (it carries the Search suggestion Google requires), the first URL-context metadata, the last usage
+     * metadata and where it ran. Same rules as the web's ChunkFold (src/stream.ts). [onSend] hears the bytes once the request
+     * went out, on a reply or on a failure after sending (not on an App Check refusal), as before.
+     */
+    private suspend fun streamGrounded(prompt: com.google.firebase.ai.type.Content, bytes: Int, onSend: (Int, Int, Int) -> Unit, onThinking: (String) -> Unit): Identified {
+        val text = StringBuilder(); val thinking = StringBuilder()
+        var source: InferenceSource? = null; var usage: UsageMetadata? = null
+        var meta: GroundingMetadata? = null; var urls: UrlContextMetadata? = null
+        try {
+            identifyModel().generateContentStream(prompt).collect { c ->
+                c.text?.let { text.append(it) }
+                c.inferenceSource?.let { source = it }
+                c.usageMetadata?.let { usage = it }
+                val c0 = c.candidates.firstOrNull()
+                c0?.groundingMetadata?.takeIf { g -> g.groundingChunks.isNotEmpty() || g.searchEntryPoint != null }?.let { meta = it }
+                if (urls == null) c0?.urlContextMetadata?.takeIf { it.urlMetadata.isNotEmpty() }?.let { urls = it }
+                c.thoughtSummary?.takeIf { it.isNotEmpty() }?.let { thinking.append(it); onThinking(thinking.toString()) }
+            }
+        } catch (e: Exception) {
+            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, usage?.totalTokenCount ?: 0, 0)
+            throw e
+        }
+        onSend(bytes, usage?.totalTokenCount ?: 0, usage?.cachedContentTokenCount ?: 0)
+        return grounded(text.toString(), thinking.toString(), meta, urls, source, bytes)
     }
 
     /** Fixed instructions first, the item last, so identify calls share their opening text (see cachedOf). Same as the web's IDENTIFY_PROMPT. */
@@ -318,20 +350,11 @@ Item: ${label ?: kind}""" + (if (printed.isNotEmpty()) "\nText printed on the it
 
     /** Only the owner-approved crop and the text read from it on this phone are sent. */
     /** [onSend] hears the bytes once the crop has gone out: on a reply, or on a failure after sending (not an App Check refusal). */
-    suspend fun identify(crop: Bitmap, kind: String, label: String?, printed: String, onSend: (Int, Int, Int) -> Unit): Identified {
+    /** [onThinking] hears "How it matched" as it streams (only when Remote Config has thinking on). */
+    suspend fun identify(crop: Bitmap, kind: String, label: String?, printed: String, onSend: (Int, Int, Int) -> Unit, onThinking: (String) -> Unit = {}): Identified {
         check(cloudConfigured) { "Cloud is not configured on this build" }
         val bytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 85, it) }.size() + printed.toByteArray().size
-        val r = try {
-            identifyModel().generateContent(content {
-                text(identifyPrompt(kind, label, printed))
-                image(crop)
-            })
-        } catch (e: Exception) {
-            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, 0, 0)
-            throw e
-        }
-        onSend(bytes, tokensOf(r), cachedOf(r))
-        return grounded(r, bytes)
+        return streamGrounded(content { text(identifyPrompt(kind, label, printed)); image(crop) }, bytes, onSend, onThinking)
     }
 
     /** Fixed instructions first, the owner's words last (see cachedOf). Same as the web's SHOP_PROMPT. */
@@ -345,17 +368,9 @@ In their own words: "$words""""
 
     /** Search shops by the owner's own words: ONLY_IN_CLOUD with Google Search. Only these words leave; no photo, no list. */
     /** [onSend] hears the bytes once the words have gone out: on a reply, or on a failure after sending (not an App Check refusal). */
-    suspend fun searchShops(words: String, onSend: (Int, Int, Int) -> Unit): Identified {
+    suspend fun searchShops(words: String, onSend: (Int, Int, Int) -> Unit, onThinking: (String) -> Unit = {}): Identified {
         check(cloudConfigured) { "Cloud is not configured on this build" }
-        val bytes = words.toByteArray(Charsets.UTF_8).size
-        val r = try {
-            identifyModel().generateContent(shopPrompt(words))
-        } catch (e: Exception) {
-            if (!(e.message ?: "").contains("appcheck", ignoreCase = true) && e !is kotlinx.coroutines.CancellationException) onSend(bytes, 0, 0)
-            throw e
-        }
-        onSend(bytes, tokensOf(r), cachedOf(r))
-        return grounded(r, bytes)
+        return streamGrounded(content { text(shopPrompt(words)) }, words.toByteArray(Charsets.UTF_8).size, onSend, onThinking)
     }
 
     /** Cloud writes it; offline (or with the API off) the SDK falls back to the on-device model. No response schema. */

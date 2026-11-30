@@ -79,9 +79,13 @@ fun ItemsScreen(vm: AppViewModel, room: String?, back: () -> Unit, onAddLine: ()
         }
         item {
             val unpriced = if (Ai.cloudConfigured) its.count(::needsPrice) else 0
-            if (pending.isNotEmpty() || unpriced > 0) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val readId = "list:${room ?: "all"}"
+            val canRead = vm.canRead && its.any { it.decision == "keep" }
+            if (pending.isNotEmpty() || unpriced > 0 || canRead) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (pending.isNotEmpty()) TogglePill("Keep all", false) { pending.forEach { i -> vm.update(i.key) { it.copy(decision = "keep") } } }
                 if (unpriced > 0) TogglePill("Suggest prices ($unpriced)", false) { suggesting = priceBatches(its) }
+                // The phone's own voice reads what is shown; nothing is sent.
+                if (canRead) TogglePill(if (vm.speaking == readId) "Stop reading" else "Read aloud", vm.speaking == readId, Ic.Speaker) { vm.readList(readId, its) }
             }
         }
         if (inRoom.isEmpty()) item {
@@ -276,6 +280,7 @@ fun PriceDialog(item: Item, vm: AppViewModel, onClose: () -> Unit) {
     var size by remember { mutableStateOf(IntSize.Zero) }
     var status by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
+    var live by remember { mutableStateOf("") }
     var printed by remember { mutableStateOf("") }
     var result by remember { mutableStateOf<Ai.Identified?>(null) }
     val scope = rememberCoroutineScope()
@@ -317,15 +322,16 @@ fun PriceDialog(item: Item, vm: AppViewModel, onClose: () -> Unit) {
                         }
                         DarkPill(if (sending) "Searching shops…" else "Find it", enabled = !sending) {
                             val c = crop() ?: return@DarkPill
-                            sending = true; status = ""; result = null
+                            sending = true; status = ""; result = null; live = ""
                             scope.launch {
-                                runCatching { vm.identify(item.key, c, printed) }
+                                runCatching { vm.identify(item.key, c, printed) { live = it } }
                                     .onSuccess { result = it }
                                     .onFailure { status = "Nothing found: ${it.message}" }
                                 sending = false
                             }
                         }
                         if (status.isNotEmpty()) Text(status, fontWeight = FontWeight.Bold)
+                        if (sending) HowMatchedLive(live)
                     }
                 }
                 result?.let { r ->

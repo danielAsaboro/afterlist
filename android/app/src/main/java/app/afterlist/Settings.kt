@@ -83,6 +83,10 @@ fun SettingsScreen(vm: AppViewModel) {
                 HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = pal.rule)
                 NavRow(Ic.Pen, "Write cover letter") { writing = true }
             }
+            if (vm.canRead) {
+                HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = pal.rule)
+                NavRow(Ic.Speaker, if (vm.speaking == "list:all") "Stop reading the list" else "Read the list aloud") { vm.readList("list:all", vm.items) }
+            }
             HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = pal.rule)
             NavRow(Ic.Share, "Share list to another device") { shareList(ctx, vm) }
         }
@@ -144,6 +148,7 @@ private fun LetterSheet(vm: AppViewModel, onClose: () -> Unit) {
     var error by remember { mutableStateOf("") }
     val text = vm.filledLetter()
     val p = pal
+    DisposableEffect(Unit) { onDispose { if (vm.speaking == "letter") vm.stopReading() } }
     ModalBottomSheet(onDismissRequest = onClose, containerColor = p.card, shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             SheetTitle("Cover letter", onClose)
@@ -167,6 +172,7 @@ private fun LetterSheet(vm: AppViewModel, onClose: () -> Unit) {
             }
             if (done && text.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TogglePill("Copy", false) { clip.setText(AnnotatedString(text)) }
+                if (vm.canRead) TogglePill(if (vm.speaking == "letter") "Stop reading" else "Read aloud", vm.speaking == "letter", Ic.Speaker) { vm.readLetter() }
                 TogglePill("Share", false) {
                     ctx.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, text), "Share letter"))
                 }
